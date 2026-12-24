@@ -12,41 +12,39 @@ Project root: `D:\rto-shield\rto-shield` (inside workspace `D:\rto-shield`)
 ## Done
 - Audited all original files in `server/` and `client/`.
 - Initialized git repository in `D:\rto-shield\rto-shield` (branch `main`).
-- **Phase 1 — Run with MongoDB, test every endpoint, fix bugs** (`cd45751`):
-  - Installed dependencies, fixed validation/error/phone-masking bugs, split into `phone.js`, `models/Order.js`, `app.js`, `index.js`, added unit/API tests, verified in browser by user screenshot (`1`, `32`, `XXXXXX3210`, scores `80` and `100`).
-- **Phase 2 — Signup/login, store-scoped orders/history, per-store unique order ID** (complete, awaiting user OK):
-  - Added `server/auth.js` (zero extra deps, built on `node:crypto`): async `scrypt` password hashing with random per-user 16-byte salt, `timingSafeEqual` verification, HS256 JWT sign/verify (blocks `alg: none`, checks expiry and signature with `timingSafeEqual`), cookie parser and `HttpOnly; SameSite=Lax` (`Secure` in production) cookie options.
-  - Added `server/models/Store.js`: `storeName`, unique lowercase `email`, `passwordHash` (`select: false`), `serializeStore()`.
-  - Updated `server/models/Order.js`: added required indexed `storeId`, replaced global `orderId` unique index with compound unique `{ storeId: 1, orderId: 1 }`, added `{ storeId: 1, phone: 1, status: 1 }` index, omitted `storeId` and raw `phone` in `serializeOrder()`.
-  - Updated `server/app.js`: `createApp({ jwtSecret })`, `requireAuth` middleware (verifies cookie JWT + confirms store exists in DB), `POST /api/auth/signup`, `POST /api/auth/login` (generic 401 message prevents email enumeration), `POST /api/auth/logout`, `GET /api/auth/me`, and scoped `GET/POST/PATCH /api/orders` by `req.storeId` (cross-store `PATCH` returns `404`). Distinguishes duplicate email vs duplicate store orderId on `11000`.
-  - Updated `server/index.js`: enforces `JWT_SECRET` >= 32 chars in production (warns and uses temporary random secret in dev if unset); checks for and warns about the legacy global `orderId_1` index without dropping anything.
-  - Updated `server/.env.example` with `JWT_SECRET` placeholder and generation command.
-  - Updated `client/src/App.jsx` & `client/src/style.css`: Sign In / Sign Up screen when logged out, store name + Log out button in header, `401` redirects back to login, fixed singular/plural (`1 high-risk order`).
-  - Added `server/auth.test.js` (3 unit tests) and updated `server/api.test.js` (7 integration tests covering auth + multi-store isolation on `rto_shield_test_p2`).
-  - Verified: `npm test` -> 22/22 pass (1121 ms); `client` `npm run build` -> pass (381 ms); live `node index.js` `/api/health` -> `ok` and unauthenticated `/api/orders` -> `401`.
+- **Phase 1 — Run with MongoDB, test every endpoint, fix bugs** (`cd45751`).
+- **Phase 2 — Signup/login, store-scoped orders/history, per-store unique order ID** (`75ce269`).
+- **Phase 3 — CSV import with column mapping, validation, duplicate handling, rejected-row report, and point-in-time scoring** (complete, awaiting user OK):
+  - Updated `server/models/Order.js`: added optional `product`, `source` (`'manual' | 'csv'`), `orderedAt` (Date), and index `{ storeId: 1, orderedAt: -1 }`.
+  - Added `server/csv.js`: zero-dependency RFC 4180 CSV parser (UTF-8 BOM, CRLF/LF, quoted commas, escaped `""`, multiline quoted fields, unclosed-quote error), strict calendar-valid `parseOrderDate` (ISO + Indian `DD/MM/YYYY` and `DD-MM-YYYY`), and `suggestMapping` (normalizes spaces/hyphens/underscores).
+  - Added `server/csvImport.js`: validates required/optional column mappings against CSV headers, limits imports to `5000` rows, validates fields (`orderId`, `phone`, `address`, `pincode`, `amount`, `payment`, `status`, `orderedAt`), catches both in-CSV and existing-DB duplicates per store, sorts valid candidates chronologically ascending, loads existing completed history per store/phone, and scores each order using **only** completed orders with strictly earlier `orderedAt` (no future leakage). Never includes raw phone numbers in `rejectedRows`.
+  - Updated `server/app.js`: added `POST /api/orders/import` (2 MB JSON body limit for CSV endpoint only; other routes stay at 100 KB), accepted optional `product` on `POST /api/orders`, sorted `GET /api/orders` by `{ orderedAt: -1, createdAt: -1 }`, and added `413` handling for oversized payloads.
+  - Added `client/src/ImportPanel.jsx` and wired into `client/src/App.jsx` & `client/src/style.css`: file picker, auto-mapped column dropdowns, import report table (imported / duplicates / rejected / warnings / rejected rows), optional `product` input on manual form, displays `product`, `orderedAt`, and `[CSV]` badge on orders, plus a button to download the synthetic sample CSV.
+  - Added `sample-data/synthetic-orders-sample.csv` (clearly labeled synthetic sample with fake `90000xxxxx` phone numbers, out-of-order dates, 1 duplicate, and 2 invalid rows).
+  - Added `server/csv.test.js` (4 unit tests) and Phase 3 integration test in `server/api.test.js` verifying out-of-order point-in-time scoring, no future leakage, existing DB history boundaries, duplicate detection, rejected row numbers with no raw phone leak, and multi-store isolation.
+  - Verified: `npm test` -> 27/27 pass (930 ms); `client` `npm run build` -> pass (408 ms).
 
 ## In Progress
-- Waiting for user OK on Phase 2 before starting Phase 3.
+- Waiting for user OK on Phase 3 before starting Phase 4.
 
 ## Next
-- **Phase 3**: CSV import of past orders with column mapping, validation, duplicate handling, rejected-row report, and point-in-time historical scoring (only history existing before each order).
-- **Phase 4**: Analytics (return rate by pincode and product) and rule backtest (flagged vs refused, missed refusals).
+- **Phase 4**: Analytics (return rate by pincode and product) and rule backtest (how many flagged orders were actually refused, plus how many refusals were missed).
 - **Phase 5**: Order webhook with signature checks and idempotency, plus job queue with retries for COD confirmation (mock messaging provider).
 - **Phase 6**: Python scoring model only if enough real labelled data; honest comparison against rules.
 - **Phase 7**: README (setup, architecture diagram, limitations) and deployment prep.
 
 ## Known Issues / Notes
-- **Legacy global index in local `rto` DB**: Because Phase 1 created a unique `orderId_1` index in `rto.orders` (and `rto_shield_test.orders`), Mongoose does not drop it automatically. Two different stores won't be able to reuse the same `orderId` on `rto` until you drop `orderId_1` (the server logs a non-destructive warning on startup). Also the 2 Phase 1 test orders in `rto` have no `storeId`, so they won't appear under new store accounts. Left untouched pending user approval.
-- **Stateless JWT logout**: `POST /api/auth/logout` clears the browser cookie (`HttpOnly`), which works for normal browser use, but a copied token stays valid until `exp` (7 days) unless we add a server-side session/revocation store later. Good interview trade-off to note.
+- **Point-in-time approximation limitation**: historical scoring uses `earlier.orderedAt < current.orderedAt` because CSV exports here don't include separate `deliveredAt`/`refusedAt` timestamps. In production, a courier often marks an order as RTO days after placement, so an order placed the next day wouldn't actually know about yesterday's refusal yet. Documented clearly in API warnings and here.
+- **Legacy global index in local `rto` DB**: `orderId_1` from Phase 1 still exists on `rto.orders` (and `rto_shield_test.orders`); server warns on startup without dropping anything.
+- **Stateless JWT logout**: clears the browser cookie; copied tokens remain valid until `exp` (7 days).
 - `npm audit` in `server/` still reports 2 critical advisories in the transitive `mongodb` driver pulled in by `mongoose@^8.9.0`. Left untouched until user approves dependency upgrade.
 - `rto_shield_baseline_check` DB (2 synthetic orders from Phase 1 probe) left untouched.
-- `GET /api/orders` caps results at the latest 100 orders (no pagination yet).
-- No rate limiting on `/api/auth/login` or CSRF header check yet (mitigated somewhat by `SameSite=Lax` + JSON Content-Type); note for Phase 7 deployment hardening.
+- `GET /api/orders` caps displayed orders at latest 100 (Phase 4 analytics will aggregate over **all** store orders in MongoDB, not just the 100 displayed).
+- No rate limiting on `/api/auth/login` yet; address in Phase 7 deployment hardening.
 
 ## Decisions
-- Use Node's built-in `crypto.scrypt` + `createHmac('sha256')` + `timingSafeEqual` for auth instead of adding `bcrypt`/`jsonwebtoken` deps — fewer packages to audit and easy to explain line by line in an interview.
-- Never hardcode a fallback JWT secret; fail fast in production and generate an ephemeral random secret in dev with a warning.
-- Store auth cookie as `HttpOnly; SameSite=Lax` (`Secure` in production) so client JS cannot read the token (XSS protection).
-- Return `404` when a store accesses another store's order `_id` so existence isn't leaked.
-- Use `rto_shield_test_p2` for Phase 2 integration tests so Phase 1's `rto_shield_test` DB isn't dropped or altered without permission.
-- Never commit `.env` or secrets.
+- Send `{ csvText, mapping }` as JSON to `POST /api/orders/import` (2 MB limit scoped to that route) instead of adding `multer`/multipart dependencies.
+- Keep CSV parser zero-dependency (`server/csv.js`) and ~130 lines total so every edge case is easy to explain in an interview.
+- Use `parseOrderDate` with explicit UTC calendar round-trip check so invalid dates like `31/02/2026` are rejected instead of rolling over.
+- Separate `sample-data/synthetic-orders-sample.csv` and label synthetic data explicitly everywhere.
+- Never commit `.env` or secrets. Never include raw phone numbers in import reports or logs.

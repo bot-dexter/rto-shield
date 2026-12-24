@@ -264,3 +264,114 @@ test('PATCH and GET validate inputs cleanly', async () => {
   assert.equal((await api('/api/orders/000000000000000000000001', { method: 'PATCH', cookie: storeACookie, body: { status: 'shipped' } })).status, 400);
   assert.equal((await api('/api/does-not-exist', { cookie: storeACookie })).status, 404);
 });
+
+test('CSV import validates auth/mapping, handles duplicates & bad rows, and scores point-in-time', async () => {
+  const mapping = {
+    orderId: 'Order ID',
+    orderedAt: 'Date',
+    phone: 'Mobile',
+    address: 'Address',
+    pincode: 'PIN',
+    amount: 'Amount',
+    payment: 'Payment',
+    status: 'Status',
+    product: 'Product',
+  };
+
+  assert.equal((await api('/api/orders/import', { method: 'POST', body: { csvText: 'a,b\n1,2', mapping } })).status, 401);
+  assert.equal((await api('/api/orders/import', { method: 'POST', cookie: storeACookie, body: { csvText: 'Order ID\n1', mapping: { orderId: 'Order ID' } } })).status, 400);
+
+  // Already-in-DB order for duplicate check (same orderId as Store A's cod-1).
+  const existingId = `${RUN_ID}-cod-1`;
+  // Synthetic phone strictly for this CSV test so it doesn't collide with earlier tests.
+  const csvPhone = '9000000777';
+  const csvText = [
+    'Order ID,Date,Mobile,Address,PIN,Amount,Payment,Status,Product',
+    // Row 2: latest order (2026-01-10) placed BEFORE row 3 in CSV — must see row 3's refusal (score 60)
+    `${RUN_ID}-CSV-3,2026-01-10,${csvPhone},"12, Second Floor, Main Market Road, Delhi",110001,999,COD,delivered,Kurta`,
+    // Row 3: earliest order (2026-01-01) refused — must NOT see future orders (score 20!)
+    `${RUN_ID}-CSV-1,01/01/2026,+91 90000-00777,"12, Second Floor, Main Market Road, Delhi",110001,999,COD,rto,Kurta`,
+    // Row 4: middle order (2026-01-05) pending — must see row 3's refusal (score 60), NOT row 2's delivery!
+    `${RUN_ID}-CSV-2,2026-01-05,0${csvPhone},"12, Second Floor, Main Market Road, Delhi",110001,999,COD,pending,Shirt`,
+    // Row 5: duplicate inside CSV
+    `${RUN_ID}-CSV-1,2026-01-12,${csvPhone},"12, Second Floor, Main Market Road, Delhi",110001,999,COD,pending,Kurta`,
+    // Row 6: duplicate already in DB
+    `${existingId},2026-01-12,${csvPhone},"12, Second Floor, Main Market Road, Delhi",110001,999,COD,pending,Kurta`,
+    // Row 7: invalid phone (raw phone must NOT appear in rejectedRows!)
+    `${RUN_ID}-CSV-BAD-PHONE,2026-01-13,123,"12, Second Floor, Main Market Road, Delhi",110001,999,COD,pending,Case`,
+    // Row 8: invalid amount
+    `${RUN_ID}-CSV-BAD-AMT,2026-01-13,9000000888,"12, Second Floor, Main Market Road, Delhi",110001,0,COD,pending,Case`,
+    // Row 9: invalid date (31 Feb)
+    `${RUN_ID}-CSV-BAD-DATE,31/02/2026,9000000888,"12, Second Floor, Main Market Road, Delhi",110001,999,COD,pending,Case`,
+  ].join('\n');
+
+  const res = await api('/api/orders/import', {
+    method: 'POST',
+    cookie: storeACookie,
+    body: { csvText, mapping },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.totalRows, 8);
+  assert.equal(res.data.imported, 3);
+  assert.equal(res.data.duplicates, 2);
+  assert.equal(res.data.rejected, 5);
+  assert.equal(res.data.rejectedRows.length, 5);
+  assert.deepEqual(res.data.rejectedRows.map(r => r.row), [5, 6, 7, 8, 9]);
+  assert.ok(!JSON.stringify(res.data.rejectedRows).includes(csvPhone));
+
+  const importedDocs = await Order.find({
+    storeId: storeAInfo.id,
+    orderId: { $in: [`${RUN_ID}-CSV-1`, `${RUN_ID}-CSV-2`, `${RUN_ID}-CSV-3`] },
+  }).lean();
+  createdOrderIds.push(...importedDocs.map(d => d._id));
+  const byId = Object.fromEntries(importedDocs.map(d => [d.orderId, d]));
+
+  assert.equal(byId[`${RUN_ID}-CSV-1`].score, 20);
+  assert.equal(byId[`${RUN_ID}-CSV-1`].status, 'refused');
+  assert.equal(byId[`${RUN_ID}-CSV-1`].source, 'csv');
+  assert.equal(byId[`${RUN_ID}-CSV-1`].product, 'Kurta');
+  assert.equal(byId[`${RUN_ID}-CSV-2`].score, 60);
+  assert.equal(byId[`${RUN_ID}-CSV-2`].level, 'high');
+  assert.equal(byId[`${RUN_ID}-CSV-3`].score, 60);
+  assert.equal(byId[`${RUN_ID}-CSV-3`].status, 'delivered');
+
+  // Verify Store B can import the SAME orderId and does NOT inherit Store A's refused history.
+  const csvB = [
+    'Order ID,Date,Mobile,Address,PIN,Amount,Payment,Status,Product',
+    `${RUN_ID}-CSV-1,2026-01-15,${csvPhone},"12, Second Floor, Main Market Road, Delhi",110001,999,COD,pending,Kurta`,
+  ].join('\n');
+  const resB = await api('/api/orders/import', {
+    method: 'POST',
+    cookie: storeBCookie,
+    body: { csvText: csvB, mapping },
+  });
+  assert.equal(resB.status, 200);
+  assert.equal(resB.data.imported, 1);
+  const storeBDoc = await Order.findOne({ storeId: storeBInfo.id, orderId: `${RUN_ID}-CSV-1` }).lean();
+  createdOrderIds.push(storeBDoc._id);
+  assert.equal(storeBDoc.score, 20);
+  assert.equal(storeBDoc.level, 'low');
+
+  // Verify Store A importing a later order (2026-02-01) sees BOTH CSV-1 (refused) and CSV-3 (delivered): 20+40-15=45.
+  const csvLater = [
+    'Order ID,Date,Mobile,Address,PIN,Amount,Payment,Status,Product',
+    `${RUN_ID}-CSV-4,2026-02-01,${csvPhone},"12, Second Floor, Main Market Road, Delhi",110001,999,COD,pending,Kurta`,
+    // Earlier order (2025-12-01) must NOT see any 2026 orders: score 20!
+    `${RUN_ID}-CSV-0,2025-12-01,${csvPhone},"12, Second Floor, Main Market Road, Delhi",110001,999,COD,pending,Kurta`,
+  ].join('\n');
+  const resLater = await api('/api/orders/import', {
+    method: 'POST',
+    cookie: storeACookie,
+    body: { csvText: csvLater, mapping },
+  });
+  assert.equal(resLater.status, 200);
+  assert.equal(resLater.data.imported, 2);
+  const laterDocs = await Order.find({
+    storeId: storeAInfo.id,
+    orderId: { $in: [`${RUN_ID}-CSV-0`, `${RUN_ID}-CSV-4`] },
+  }).lean();
+  createdOrderIds.push(...laterDocs.map(d => d._id));
+  const laterById = Object.fromEntries(laterDocs.map(d => [d.orderId, d]));
+  assert.equal(laterById[`${RUN_ID}-CSV-0`].score, 20);
+  assert.equal(laterById[`${RUN_ID}-CSV-4`].score, 45);
+});

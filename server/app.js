@@ -10,6 +10,7 @@ import {
   verifyPassword,
   verifyToken,
 } from './auth.js';
+import { importOrdersFromCsv } from './csvImport.js';
 import { Order, PAYMENTS, STATUSES, LEVELS, serializeOrder } from './models/Order.js';
 import { Store, serializeStore } from './models/Store.js';
 import { isValidPhone, normalizePhone } from './phone.js';
@@ -28,7 +29,13 @@ export function createApp({ jwtSecret } = {}) {
   }
 
   const app = express();
-  app.use(express.json({ limit: '100kb' }));
+  const smallJson = express.json({ limit: '100kb' });
+  const csvJson = express.json({ limit: '2mb' });
+
+  app.use((req, res, next) => {
+    if (req.path === '/api/orders/import') return csvJson(req, res, next);
+    return smallJson(req, res, next);
+  });
 
   async function requireAuth(req, res, next) {
     const cookies = parseCookies(req.headers.cookie);
@@ -108,12 +115,23 @@ export function createApp({ jwtSecret } = {}) {
     res.json({ store: serializeStore(req.store) });
   });
 
+  app.post('/api/orders/import', requireAuth, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const report = await importOrdersFromCsv({
+      storeId: req.storeId,
+      csvText: body.csvText,
+      mapping: body.mapping,
+    });
+    res.json(report);
+  });
+
   app.post('/api/orders', requireAuth, async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const orderId = readString(body.orderId);
     const phone = normalizePhone(body.phone);
     const address = readString(body.address);
     const pincode = readString(body.pincode);
+    const product = readString(body.product).slice(0, 120);
     const payment = readString(body.payment).toUpperCase();
     const amount = body.amount === '' || body.amount === null || body.amount === undefined
       ? NaN
@@ -138,8 +156,11 @@ export function createApp({ jwtSecret } = {}) {
       phone,
       address,
       pincode,
+      product,
       amount,
       payment,
+      source: 'manual',
+      orderedAt: new Date(),
       ...risk,
     });
     res.status(201).json(serializeOrder(order));
@@ -158,7 +179,7 @@ export function createApp({ jwtSecret } = {}) {
       filter.level = level;
     }
 
-    const orders = await Order.find(filter).sort('-createdAt').limit(ORDER_LIST_LIMIT);
+    const orders = await Order.find(filter).sort({ orderedAt: -1, createdAt: -1 }).limit(ORDER_LIST_LIMIT);
     res.json(orders.map(serializeOrder));
   });
 
@@ -187,6 +208,12 @@ export function createApp({ jwtSecret } = {}) {
   app.use((err, _req, res, _next) => {
     if (err.type === 'entity.parse.failed') {
       return res.status(400).json({ error: 'Invalid JSON body' });
+    }
+    if (err.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Request payload is too large' });
+    }
+    if (err.statusCode >= 400 && err.statusCode < 500) {
+      return res.status(err.statusCode).json({ error: err.message });
     }
     if (err.code === 11000) {
       if (err.keyPattern?.email) {

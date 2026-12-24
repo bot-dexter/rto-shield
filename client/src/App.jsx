@@ -1,8 +1,16 @@
 import { useEffect, useState } from 'react';
+import ImportPanel from './ImportPanel.jsx';
 
-const emptyOrder = { orderId: '', phone: '', address: '', pincode: '', amount: '', payment: 'COD' };
+const emptyOrder = { orderId: '', phone: '', address: '', pincode: '', product: '', amount: '', payment: 'COD' };
 const emptyAuth = { storeName: '', email: '', password: '' };
-const orderLabels = { orderId: 'Order ID', phone: 'Phone', address: 'Full address', pincode: 'Pincode', amount: 'Amount (₹)' };
+const orderLabels = {
+  orderId: 'Order ID',
+  phone: 'Phone',
+  address: 'Full address',
+  pincode: 'Pincode',
+  product: 'Product (optional)',
+  amount: 'Amount (₹)',
+};
 
 export default function App() {
   const [store, setStore] = useState(null);
@@ -199,7 +207,7 @@ export default function App() {
         {Object.entries(orderLabels).map(([key, label]) => (
           <input
             key={key}
-            required
+            required={key !== 'product'}
             type={key === 'amount' ? 'number' : 'text'}
             min={key === 'amount' ? '1' : undefined}
             step={key === 'amount' ? 'any' : undefined}
@@ -214,16 +222,22 @@ export default function App() {
         </select>
         <button disabled={busy}>{busy ? 'Saving...' : 'Add order'}</button>
       </form>
+
+      <ImportPanel call={call} onImported={loadOrders} busy={busy} setBusy={setBusy} setError={setError} />
+
       {error && <p role="alert" className="error">{error}</p>}
       {loading && <p>Loading orders...</p>}
-      {!loading && !orders.length && <p>No orders yet. Add one above to see its risk score.</p>}
+      {!loading && !orders.length && <p>No orders yet. Add one above or import a CSV to see risk scores.</p>}
       <ul>
         {orders.map(o => (
           <li key={o._id} className={o.level}>
             <strong>{o.score}</strong>
             <div>
               <b>{o.orderId}</b>, ₹{o.amount}, {o.payment}, {o.pincode}
+              {o.product ? `, ${o.product}` : ''}
               {o.phoneMasked ? `, ${o.phoneMasked}` : ''}
+              {o.orderedAt ? ` · ${new Date(o.orderedAt).toLocaleDateString('en-IN')}` : ''}
+              {o.source === 'csv' ? ' [CSV]' : ''}
               <small>{o.level} risk: {o.reasons.join(', ')}</small>
             </div>
             <select
