@@ -1,21 +1,30 @@
+import { randomBytes } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
 import { createApp } from './app.js';
 import { Order } from './models/Order.js';
+import { Store } from './models/Store.js';
 
-// Synthetic test data only; never connects to production or deletes unrelated data.
-const TEST_MONGO_URL = process.env.TEST_MONGO_URL || 'mongodb://127.0.0.1:27017/rto_shield_test';
+// Synthetic test data only; uses a dedicated test DB and deletes only its own created records.
+const TEST_MONGO_URL = process.env.TEST_MONGO_URL || 'mongodb://127.0.0.1:27017/rto_shield_test_p2';
+const TEST_JWT_SECRET = randomBytes(32).toString('hex');
 const RUN_ID = `TEST-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+
+const createdStoreIds = [];
 const createdOrderIds = [];
 
 let server;
 let baseUrl;
+let storeACookie;
+let storeBCookie;
+let storeAInfo;
+let storeBInfo;
 
 before(async () => {
   await mongoose.connect(TEST_MONGO_URL);
-  await Order.init();
-  const app = createApp();
+  await Promise.all([Store.init(), Order.init()]);
+  const app = createApp({ jwtSecret: TEST_JWT_SECRET });
   server = app.listen(0);
   await new Promise(resolve => server.once('listening', resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -23,14 +32,18 @@ before(async () => {
 
 after(async () => {
   if (createdOrderIds.length > 0) {
-    await Order.deleteMany({ orderId: { $in: createdOrderIds } });
+    await Order.deleteMany({ _id: { $in: createdOrderIds } });
+  }
+  if (createdStoreIds.length > 0) {
+    await Store.deleteMany({ _id: { $in: createdStoreIds } });
   }
   await new Promise(resolve => server.close(resolve));
   await mongoose.disconnect();
 });
 
-async function api(path, { method = 'GET', body, rawBody, headers = {} } = {}) {
+async function api(path, { method = 'GET', body, rawBody, cookie, headers = {} } = {}) {
   const opts = { method, headers: { ...headers } };
+  if (cookie) opts.headers.Cookie = cookie;
   if (rawBody !== undefined) {
     opts.body = rawBody;
     if (!opts.headers['Content-Type']) opts.headers['Content-Type'] = 'application/json';
@@ -40,14 +53,14 @@ async function api(path, { method = 'GET', body, rawBody, headers = {} } = {}) {
   }
   const res = await fetch(`${baseUrl}${path}`, opts);
   const data = await res.json().catch(() => null);
-  return { status: res.status, data };
+  const setCookie = res.headers.get('set-cookie') || '';
+  const sessionCookie = setCookie.split(';')[0] || '';
+  return { status: res.status, data, setCookie, sessionCookie };
 }
 
-function makeOrder(suffix, overrides = {}) {
-  const orderId = `${RUN_ID}-${suffix}`;
-  createdOrderIds.push(orderId);
+function makeOrderPayload(suffix, overrides = {}) {
   return {
-    orderId,
+    orderId: `${RUN_ID}-${suffix}`,
     phone: '9000000001',
     address: '12, Second Floor, Main Market Road, Delhi',
     pincode: '110001',
@@ -57,122 +70,197 @@ function makeOrder(suffix, overrides = {}) {
   };
 }
 
-test('GET /api/health reports database connected', async () => {
+async function createOrder(cookie, suffix, overrides = {}) {
+  const res = await api('/api/orders', {
+    method: 'POST',
+    cookie,
+    body: makeOrderPayload(suffix, overrides),
+  });
+  if (res.status === 201 && res.data?._id) createdOrderIds.push(res.data._id);
+  return res;
+}
+
+test('GET /api/health reports database connected (public)', async () => {
   const { status, data } = await api('/api/health');
   assert.equal(status, 200);
   assert.deepEqual(data, { status: 'ok', db: 'connected' });
 });
 
-test('POST /api/orders creates COD order and masks phone', async () => {
-  const payload = makeOrder('cod-1');
-  const { status, data } = await api('/api/orders', { method: 'POST', body: payload });
-  assert.equal(status, 201);
-  assert.equal(data.orderId, payload.orderId);
-  assert.equal(data.score, 20);
-  assert.equal(data.level, 'low');
-  assert.equal(data.phone, undefined);
-  assert.equal(data.phoneMasked, 'XXXXXX0001');
+test('protected endpoints reject unauthenticated requests with 401', async () => {
+  assert.equal((await api('/api/auth/me')).status, 401);
+  assert.equal((await api('/api/orders')).status, 401);
+  assert.equal((await api('/api/orders', { method: 'POST', body: makeOrderPayload('unauth') })).status, 401);
+  assert.equal((await api('/api/orders/000000000000000000000001', { method: 'PATCH', body: { status: 'delivered' } })).status, 401);
 });
 
-test('POST /api/orders creates PREPAID order with score 0', async () => {
-  const payload = makeOrder('prepaid-1', { payment: 'prepaid', amount: 4500 });
-  const { status, data } = await api('/api/orders', { method: 'POST', body: payload });
-  assert.equal(status, 201);
-  assert.equal(data.payment, 'PREPAID');
-  assert.equal(data.score, 0);
-  assert.equal(data.level, 'low');
+test('signup creates two stores with HttpOnly session cookies and validates input', async () => {
+  assert.equal((await api('/api/auth/signup', { method: 'POST', body: { storeName: 'A', email: 'bad', password: '123' } })).status, 400);
+
+  const emailA = `store-a-${RUN_ID.toLowerCase()}@example.test`;
+  const signupA = await api('/api/auth/signup', {
+    method: 'POST',
+    body: { storeName: 'Alpha Crafts', email: emailA, password: 'TestPassword123!' },
+  });
+  assert.equal(signupA.status, 201);
+  assert.equal(signupA.data.store.storeName, 'Alpha Crafts');
+  assert.equal(signupA.data.store.passwordHash, undefined);
+  assert.match(signupA.setCookie, /HttpOnly/i);
+  assert.match(signupA.setCookie, /SameSite=Lax/i);
+  storeACookie = signupA.sessionCookie;
+  storeAInfo = signupA.data.store;
+  createdStoreIds.push(storeAInfo.id);
+
+  // Duplicate email returns 409 with account-specific message.
+  const dup = await api('/api/auth/signup', {
+    method: 'POST',
+    body: { storeName: 'Duplicate Alpha', email: emailA.toUpperCase(), password: 'TestPassword123!' },
+  });
+  assert.equal(dup.status, 409);
+  assert.match(dup.data.error, /email already exists/i);
+
+  const emailB = `store-b-${RUN_ID.toLowerCase()}@example.test`;
+  const signupB = await api('/api/auth/signup', {
+    method: 'POST',
+    body: { storeName: 'Beta Apparel', email: emailB, password: 'TestPassword456!' },
+  });
+  assert.equal(signupB.status, 201);
+  storeBCookie = signupB.sessionCookie;
+  storeBInfo = signupB.data.store;
+  createdStoreIds.push(storeBInfo.id);
 });
 
-test('POST /api/orders rejects duplicate orderId with 409', async () => {
-  const payload = makeOrder('dup-1');
-  const first = await api('/api/orders', { method: 'POST', body: payload });
-  assert.equal(first.status, 201);
-  const second = await api('/api/orders', { method: 'POST', body: payload });
-  assert.equal(second.status, 409);
-  assert.match(second.data.error, /already exists/i);
+test('login, /api/auth/me, and logout work as expected', async () => {
+  const me = await api('/api/auth/me', { cookie: storeACookie });
+  assert.equal(me.status, 200);
+  assert.equal(me.data.store.id, storeAInfo.id);
+
+  const badPass = await api('/api/auth/login', {
+    method: 'POST',
+    body: { email: storeAInfo.email, password: 'wrong-password' },
+  });
+  const badEmail = await api('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'nobody@example.test', password: 'wrong-password' },
+  });
+  assert.equal(badPass.status, 401);
+  assert.equal(badEmail.status, 401);
+  assert.equal(badPass.data.error, badEmail.data.error);
+
+  const login = await api('/api/auth/login', {
+    method: 'POST',
+    body: { email: storeAInfo.email, password: 'TestPassword123!' },
+  });
+  assert.equal(login.status, 200);
+  assert.equal(login.data.store.id, storeAInfo.id);
+  storeACookie = login.sessionCookie;
+
+  const logout = await api('/api/auth/logout', { method: 'POST', cookie: storeBCookie });
+  assert.equal(logout.status, 200);
+  assert.match(logout.setCookie, /Max-Age=0|Expires=Thu, 01 Jan 1970/i);
 });
 
-test('POST /api/orders validates whitespace, phone, amount, payment, and malformed JSON', async () => {
-  assert.equal((await api('/api/orders', { method: 'POST', body: makeOrder('bad-addr', { address: '   ' }) })).status, 400);
-  assert.equal((await api('/api/orders', { method: 'POST', body: makeOrder('bad-phone', { phone: '123' }) })).status, 400);
-  assert.equal((await api('/api/orders', { method: 'POST', body: makeOrder('obj-phone', { phone: { $ne: '' } }) })).status, 400);
-  assert.equal((await api('/api/orders', { method: 'POST', body: makeOrder('bad-amt-0', { amount: 0 }) })).status, 400);
-  assert.equal((await api('/api/orders', { method: 'POST', body: makeOrder('bad-amt-txt', { amount: 'abc' }) })).status, 400);
-  assert.equal((await api('/api/orders', { method: 'POST', body: makeOrder('bad-pay', { payment: 'UPI' }) })).status, 400);
-  assert.equal((await api('/api/orders', { method: 'POST', rawBody: '{invalid' })).status, 400);
+test('POST /api/orders creates COD and PREPAID orders, masks phone, validates errors', async () => {
+  const cod = await createOrder(storeACookie, 'cod-1');
+  assert.equal(cod.status, 201);
+  assert.equal(cod.data.score, 20);
+  assert.equal(cod.data.phone, undefined);
+  assert.equal(cod.data.storeId, undefined);
+  assert.equal(cod.data.phoneMasked, 'XXXXXX0001');
+
+  const prepaid = await createOrder(storeACookie, 'prepaid-1', { payment: 'prepaid', amount: 4500 });
+  assert.equal(prepaid.status, 201);
+  assert.equal(prepaid.data.payment, 'PREPAID');
+  assert.equal(prepaid.data.score, 0);
+
+  const badPin = await createOrder(storeACookie, 'bad-pin', { pincode: '000111' });
+  assert.equal(badPin.status, 201);
+  assert.equal(badPin.data.score, 45);
+  assert.ok(badPin.data.reasons.includes('Invalid pincode'));
+
+  assert.equal((await createOrder(storeACookie, 'bad-addr', { address: '   ' })).status, 400);
+  assert.equal((await createOrder(storeACookie, 'bad-phone', { phone: '123' })).status, 400);
+  assert.equal((await createOrder(storeACookie, 'obj-phone', { phone: { $ne: '' } })).status, 400);
+  assert.equal((await createOrder(storeACookie, 'bad-amt', { amount: 0 })).status, 400);
+  assert.equal((await createOrder(storeACookie, 'bad-pay', { payment: 'UPI' })).status, 400);
+  assert.equal((await api('/api/orders', { method: 'POST', cookie: storeACookie, rawBody: '{bad' })).status, 400);
 });
 
-test('POST /api/orders accepts invalid pincode and flags it', async () => {
-  const payload = makeOrder('bad-pin', { pincode: '000111' });
-  const { status, data } = await api('/api/orders', { method: 'POST', body: payload });
-  assert.equal(status, 201);
-  assert.equal(data.score, 45);
-  assert.equal(data.level, 'medium');
-  assert.ok(data.reasons.includes('Invalid pincode'));
-});
+test('stores are isolated: same orderId allowed across stores, orders and history do not leak', async () => {
+  const sharedId = `${RUN_ID}-SHARED-1`;
+  const orderA = await api('/api/orders', {
+    method: 'POST',
+    cookie: storeACookie,
+    body: makeOrderPayload('x', { orderId: sharedId, phone: '+91 90000-00099' }),
+  });
+  assert.equal(orderA.status, 201);
+  createdOrderIds.push(orderA.data._id);
 
-test('history matches across +91/formatted phone numbers for refused and delivered', async () => {
-  const phoneA = '+91 90000-00099';
-  const phoneB = '09000000099';
-  const first = await api('/api/orders', { method: 'POST', body: makeOrder('hist-1', { phone: phoneA }) });
-  assert.equal(first.status, 201);
+  // Duplicate orderId in SAME store -> 409.
+  const dupA = await api('/api/orders', {
+    method: 'POST',
+    cookie: storeACookie,
+    body: makeOrderPayload('x', { orderId: sharedId }),
+  });
+  assert.equal(dupA.status, 409);
 
-  const patchRefused = await api(`/api/orders/${first.data._id}`, {
+  // Same orderId in DIFFERENT store -> 201!
+  const orderB = await api('/api/orders', {
+    method: 'POST',
+    cookie: storeBCookie,
+    body: makeOrderPayload('x', { orderId: sharedId, phone: '9000000099' }),
+  });
+  assert.equal(orderB.status, 201);
+  createdOrderIds.push(orderB.data._id);
+
+  // Mark Store A's order refused.
+  const refuseA = await api(`/api/orders/${orderA.data._id}`, {
     method: 'PATCH',
+    cookie: storeACookie,
     body: { status: 'refused' },
   });
-  assert.equal(patchRefused.status, 200);
-  assert.equal(patchRefused.data.status, 'refused');
+  assert.equal(refuseA.status, 200);
 
-  const second = await api('/api/orders', { method: 'POST', body: makeOrder('hist-2', { phone: phoneB }) });
-  assert.equal(second.status, 201);
-  assert.equal(second.data.score, 60);
-  assert.equal(second.data.level, 'high');
-
-  const patchDelivered = await api(`/api/orders/${second.data._id}`, {
+  // Store B cannot patch Store A's order (404, no existence leak).
+  const crossPatch = await api(`/api/orders/${orderA.data._id}`, {
     method: 'PATCH',
+    cookie: storeBCookie,
     body: { status: 'delivered' },
   });
-  assert.equal(patchDelivered.status, 200);
+  assert.equal(crossPatch.status, 404);
 
-  const third = await api('/api/orders', { method: 'POST', body: makeOrder('hist-3', { phone: '9000000099' }) });
-  assert.equal(third.status, 201);
-  // 20 (COD) + 40 (1 refused) - 15 (1 delivered) = 45
-  assert.equal(third.data.score, 45);
-  assert.equal(third.data.level, 'medium');
-});
+  // Same customer phone in Store A scores high (60), in Store B still scores low (20)!
+  const followUpA = await createOrder(storeACookie, 'hist-a-2', { phone: '09000000099' });
+  assert.equal(followUpA.status, 201);
+  assert.equal(followUpA.data.score, 60);
+  assert.equal(followUpA.data.level, 'high');
 
-test('GET /api/orders returns masked orders and validates filters', async () => {
-  const list = await api('/api/orders');
-  assert.equal(list.status, 200);
-  assert.ok(Array.isArray(list.data));
-  const ours = list.data.find(o => o.orderId === `${RUN_ID}-cod-1`);
-  assert.ok(ours);
-  assert.equal(ours.phone, undefined);
-  assert.equal(ours.phoneMasked, 'XXXXXX0001');
+  const followUpB = await createOrder(storeBCookie, 'hist-b-2', { phone: '9000000099' });
+  assert.equal(followUpB.status, 201);
+  assert.equal(followUpB.data.score, 20);
+  assert.equal(followUpB.data.level, 'low');
 
-  assert.equal((await api('/api/orders?level=high')).status, 200);
-  assert.equal((await api('/api/orders?status=bogus')).status, 400);
-  assert.equal((await api('/api/orders?level=extreme')).status, 400);
-});
+  // Store B's list contains only Store B's orders.
+  const listB = await api('/api/orders', { cookie: storeBCookie });
+  assert.equal(listB.status, 200);
+  assert.equal(listB.data.length, 2);
+  assert.ok(listB.data.every(o => o._id !== orderA.data._id));
 
-test('PATCH /api/orders/:id validates body, status, and ObjectId', async () => {
-  assert.equal((await api('/api/orders/000000000000000000000001', { method: 'PATCH' })).status, 400);
-  assert.equal((await api('/api/orders/000000000000000000000001', { method: 'PATCH', body: {} })).status, 400);
-  assert.equal((await api('/api/orders/000000000000000000000001', { method: 'PATCH', body: { status: null } })).status, 400);
-  assert.equal((await api('/api/orders/000000000000000000000001', { method: 'PATCH', body: { status: 'shipped' } })).status, 400);
-  assert.equal((await api('/api/orders/not-an-id', { method: 'PATCH', body: { status: 'delivered' } })).status, 400);
-
-  const missing = await api('/api/orders/000000000000000000000001', {
+  // Verify delivered discount still works within Store A.
+  await api(`/api/orders/${followUpA.data._id}`, {
     method: 'PATCH',
+    cookie: storeACookie,
     body: { status: 'delivered' },
   });
-  assert.equal(missing.status, 404);
-  assert.deepEqual(missing.data, { error: 'Order not found' });
+  const followUpA3 = await createOrder(storeACookie, 'hist-a-3', { phone: '9000000099' });
+  assert.equal(followUpA3.data.score, 45);
+  assert.equal(followUpA3.data.level, 'medium');
 });
 
-test('unknown /api route returns 404 JSON', async () => {
-  const res = await api('/api/does-not-exist');
-  assert.equal(res.status, 404);
-  assert.deepEqual(res.data, { error: 'Not found' });
+test('PATCH and GET validate inputs cleanly', async () => {
+  assert.equal((await api('/api/orders?status=bogus', { cookie: storeACookie })).status, 400);
+  assert.equal((await api('/api/orders?level=extreme', { cookie: storeACookie })).status, 400);
+  assert.equal((await api('/api/orders/not-an-id', { method: 'PATCH', cookie: storeACookie, body: { status: 'delivered' } })).status, 400);
+  assert.equal((await api('/api/orders/000000000000000000000001', { method: 'PATCH', cookie: storeACookie, body: {} })).status, 400);
+  assert.equal((await api('/api/orders/000000000000000000000001', { method: 'PATCH', cookie: storeACookie, body: { status: 'shipped' } })).status, 400);
+  assert.equal((await api('/api/does-not-exist', { cookie: storeACookie })).status, 404);
 });

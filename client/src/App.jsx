@@ -1,61 +1,202 @@
 import { useEffect, useState } from 'react';
 
-const empty = { orderId: '', phone: '', address: '', pincode: '', amount: '', payment: 'COD' };
-const labels = { orderId: 'Order ID', phone: 'Phone', address: 'Full address', pincode: 'Pincode', amount: 'Amount (₹)' };
+const emptyOrder = { orderId: '', phone: '', address: '', pincode: '', amount: '', payment: 'COD' };
+const emptyAuth = { storeName: '', email: '', password: '' };
+const orderLabels = { orderId: 'Order ID', phone: 'Phone', address: 'Full address', pincode: 'Pincode', amount: 'Amount (₹)' };
 
 export default function App() {
+  const [store, setStore] = useState(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authMode, setAuthMode] = useState('login');
+  const [authForm, setAuthForm] = useState(emptyAuth);
+
   const [orders, setOrders] = useState([]);
-  const [form, setForm] = useState(empty);
+  const [form, setForm] = useState(emptyOrder);
   const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
 
   async function call(url, method = 'GET', body) {
-    const options = { method };
+    const options = { method, credentials: 'same-origin' };
     if (body !== undefined) {
       options.headers = { 'Content-Type': 'application/json' };
       options.body = JSON.stringify(body);
     }
     const res = await fetch(url, options);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'Could not reach the server');
+    if (res.status === 401 && !url.startsWith('/api/auth/')) {
+      setStore(null);
+      setOrders([]);
+    }
+    if (!res.ok) {
+      const err = new Error(data.error || 'Could not reach the server');
+      err.status = res.status;
+      throw err;
+    }
     return data;
   }
 
-  const load = () =>
-    call('/api/orders')
+  const loadOrders = () => {
+    setLoading(true);
+    return call('/api/orders')
       .then(setOrders)
-      .catch(e => setError(e.message))
+      .catch(e => {
+        if (e.status !== 401) setError(e.message);
+      })
       .finally(() => setLoading(false));
+  };
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    call('/api/auth/me')
+      .then(data => {
+        setStore(data.store);
+        return loadOrders();
+      })
+      .catch(() => {
+        setStore(null);
+      })
+      .finally(() => setAuthChecked(true));
+  }, []);
+
+  async function submitAuth(e) {
+    e.preventDefault();
+    setError('');
+    setBusy(true);
+    try {
+      const endpoint = authMode === 'signup' ? '/api/auth/signup' : '/api/auth/login';
+      const payload = authMode === 'signup'
+        ? authForm
+        : { email: authForm.email, password: authForm.password };
+      const data = await call(endpoint, 'POST', payload);
+      setStore(data.store);
+      setAuthForm(emptyAuth);
+      await loadOrders();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function logout() {
+    setError('');
+    setBusy(true);
+    try {
+      await call('/api/auth/logout', 'POST');
+    } finally {
+      setStore(null);
+      setOrders([]);
+      setForm(emptyOrder);
+      setBusy(false);
+    }
+  }
 
   async function run(action) {
     setError('');
     setBusy(true);
-    try { await action(); await load(); } catch (e) { setError(e.message); } finally { setBusy(false); }
+    try { await action(); await loadOrders(); } catch (e) { setError(e.message); } finally { setBusy(false); }
   }
 
   const add = e => {
     e.preventDefault();
     run(async () => {
       await call('/api/orders', 'POST', { ...form, amount: Number(form.amount) });
-      setForm(empty);
+      setForm(emptyOrder);
     });
   };
 
+  if (!authChecked) {
+    return (
+      <main>
+        <h1>RTO Shield</h1>
+        <p>Checking session...</p>
+      </main>
+    );
+  }
+
+  if (!store) {
+    return (
+      <main className="auth-shell">
+        <h1>RTO Shield</h1>
+        <p>Sign in to manage COD risk scoring for your store.</p>
+        <div className="auth-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={authMode === 'login'}
+            className={authMode === 'login' ? 'active' : ''}
+            onClick={() => { setAuthMode('login'); setError(''); }}
+          >
+            Log in
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={authMode === 'signup'}
+            className={authMode === 'signup' ? 'active' : ''}
+            onClick={() => { setAuthMode('signup'); setError(''); }}
+          >
+            Sign up
+          </button>
+        </div>
+        <form className="auth-form" onSubmit={submitAuth}>
+          {authMode === 'signup' && (
+            <input
+              required
+              minLength={2}
+              aria-label="Store name"
+              placeholder="Store name"
+              value={authForm.storeName}
+              onChange={e => setAuthForm({ ...authForm, storeName: e.target.value })}
+            />
+          )}
+          <input
+            required
+            type="email"
+            aria-label="Email"
+            placeholder="Email"
+            autoComplete="email"
+            value={authForm.email}
+            onChange={e => setAuthForm({ ...authForm, email: e.target.value })}
+          />
+          <input
+            required
+            type="password"
+            minLength={authMode === 'signup' ? 8 : undefined}
+            aria-label="Password"
+            placeholder={authMode === 'signup' ? 'Password (min 8 chars)' : 'Password'}
+            autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+            value={authForm.password}
+            onChange={e => setAuthForm({ ...authForm, password: e.target.value })}
+          />
+          <button disabled={busy}>
+            {busy ? 'Please wait...' : authMode === 'signup' ? 'Create store account' : 'Log in'}
+          </button>
+        </form>
+        {error && <p role="alert" className="error">{error}</p>}
+      </main>
+    );
+  }
+
+  const highRiskPending = orders.filter(o => o.level === 'high' && o.status === 'pending').length;
   const done = orders.filter(o => o.status !== 'pending');
   const refused = done.filter(o => o.status === 'refused').length;
 
   return (
     <main>
-      <h1>RTO Shield</h1>
+      <header className="topbar">
+        <div>
+          <h1>RTO Shield</h1>
+          <small>{store.storeName} ({store.email})</small>
+        </div>
+        <button type="button" disabled={busy} onClick={logout}>Log out</button>
+      </header>
       <p>
-        {orders.filter(o => o.level === 'high' && o.status === 'pending').length} high-risk orders to confirm.
-        {' '}Return rate (latest {orders.length} orders): {done.length ? Math.round((refused / done.length) * 100) + '%' : 'no results yet'}.
+        {highRiskPending} high-risk {highRiskPending === 1 ? 'order' : 'orders'} to confirm.
+        {' '}Return rate (latest {orders.length} {orders.length === 1 ? 'order' : 'orders'}): {done.length ? Math.round((refused / done.length) * 100) + '%' : 'no results yet'}.
       </p>
       <form onSubmit={add}>
-        {Object.entries(labels).map(([key, label]) => (
+        {Object.entries(orderLabels).map(([key, label]) => (
           <input
             key={key}
             required

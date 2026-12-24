@@ -1,18 +1,54 @@
 import express from 'express';
 import mongoose from 'mongoose';
+import {
+  SESSION_COOKIE,
+  SESSION_TTL_SECONDS,
+  cookieOptions,
+  hashPassword,
+  parseCookies,
+  signToken,
+  verifyPassword,
+  verifyToken,
+} from './auth.js';
 import { Order, PAYMENTS, STATUSES, LEVELS, serializeOrder } from './models/Order.js';
+import { Store, serializeStore } from './models/Store.js';
 import { isValidPhone, normalizePhone } from './phone.js';
 import { scoreOrder } from './score.js';
 
 const ORDER_LIST_LIMIT = 100;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function readString(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-export function createApp() {
+export function createApp({ jwtSecret } = {}) {
+  if (!jwtSecret || jwtSecret.length < 32) {
+    throw new Error('createApp requires a jwtSecret of at least 32 characters');
+  }
+
   const app = express();
   app.use(express.json({ limit: '100kb' }));
+
+  async function requireAuth(req, res, next) {
+    const cookies = parseCookies(req.headers.cookie);
+    const payload = verifyToken(cookies[SESSION_COOKIE], jwtSecret);
+    if (!payload || !mongoose.isValidObjectId(payload.sub)) {
+      return res.status(401).json({ error: 'Please sign in' });
+    }
+    const store = await Store.findById(payload.sub).select('storeName email').lean();
+    if (!store) {
+      return res.status(401).json({ error: 'Please sign in' });
+    }
+    req.store = store;
+    req.storeId = store._id;
+    next();
+  }
+
+  function startSession(res, store) {
+    const token = signToken({ sub: String(store._id) }, jwtSecret, SESSION_TTL_SECONDS);
+    res.cookie(SESSION_COOKIE, token, { ...cookieOptions(), maxAge: SESSION_TTL_SECONDS * 1000 });
+  }
 
   app.get('/api/health', (_req, res) => {
     const connected = mongoose.connection.readyState === 1;
@@ -22,7 +58,57 @@ export function createApp() {
     });
   });
 
-  app.post('/api/orders', async (req, res) => {
+  app.post('/api/auth/signup', async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const storeName = readString(body.storeName);
+    const email = readString(body.email).toLowerCase();
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (storeName.length < 2 || storeName.length > 100) {
+      return res.status(400).json({ error: 'Store name must be 2 to 100 characters' });
+    }
+    if (!EMAIL_REGEX.test(email)) {
+      return res.status(400).json({ error: 'Enter a valid email address' });
+    }
+    if (password.length < 8 || password.length > 128) {
+      return res.status(400).json({ error: 'Password must be 8 to 128 characters' });
+    }
+
+    const passwordHash = await hashPassword(password);
+    const store = await Store.create({ storeName, email, passwordHash });
+    startSession(res, store);
+    res.status(201).json({ store: serializeStore(store) });
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const email = readString(body.email).toLowerCase();
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!EMAIL_REGEX.test(email) || !password) {
+      return res.status(400).json({ error: 'Email and password are required' });
+    }
+
+    const store = await Store.findOne({ email }).select('+passwordHash');
+    const valid = store ? await verifyPassword(password, store.passwordHash) : false;
+    if (!valid) {
+      return res.status(401).json({ error: 'Invalid email or password' });
+    }
+
+    startSession(res, store);
+    res.json({ store: serializeStore(store) });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    res.clearCookie(SESSION_COOKIE, cookieOptions());
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req, res) => {
+    res.json({ store: serializeStore(req.store) });
+  });
+
+  app.post('/api/orders', requireAuth, async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const orderId = readString(body.orderId);
     const phone = normalizePhone(body.phone);
@@ -41,17 +127,26 @@ export function createApp() {
     if (!PAYMENTS.includes(payment)) return res.status(400).json({ error: 'Payment must be COD or PREPAID' });
 
     const [refused, delivered] = await Promise.all([
-      Order.countDocuments({ phone, status: 'refused' }),
-      Order.countDocuments({ phone, status: 'delivered' }),
+      Order.countDocuments({ storeId: req.storeId, phone, status: 'refused' }),
+      Order.countDocuments({ storeId: req.storeId, phone, status: 'delivered' }),
     ]);
 
     const risk = scoreOrder({ orderId, phone, address, pincode, amount, payment }, { refused, delivered });
-    const order = await Order.create({ orderId, phone, address, pincode, amount, payment, ...risk });
+    const order = await Order.create({
+      storeId: req.storeId,
+      orderId,
+      phone,
+      address,
+      pincode,
+      amount,
+      payment,
+      ...risk,
+    });
     res.status(201).json(serializeOrder(order));
   });
 
-  app.get('/api/orders', async (req, res) => {
-    const filter = {};
+  app.get('/api/orders', requireAuth, async (req, res) => {
+    const filter = { storeId: req.storeId };
     if (req.query.status !== undefined) {
       const status = readString(req.query.status);
       if (!STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status filter' });
@@ -67,7 +162,7 @@ export function createApp() {
     res.json(orders.map(serializeOrder));
   });
 
-  app.patch('/api/orders/:id', async (req, res) => {
+  app.patch('/api/orders/:id', requireAuth, async (req, res) => {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({ error: 'Invalid order ID' });
     }
@@ -76,8 +171,8 @@ export function createApp() {
       return res.status(400).json({ error: `Status must be one of: ${STATUSES.join(', ')}` });
     }
 
-    const order = await Order.findByIdAndUpdate(
-      req.params.id,
+    const order = await Order.findOneAndUpdate(
+      { _id: req.params.id, storeId: req.storeId },
       { status },
       { new: true, runValidators: true },
     );
@@ -94,12 +189,15 @@ export function createApp() {
       return res.status(400).json({ error: 'Invalid JSON body' });
     }
     if (err.code === 11000) {
-      return res.status(409).json({ error: 'This order ID already exists' });
+      if (err.keyPattern?.email) {
+        return res.status(409).json({ error: 'An account with this email already exists' });
+      }
+      return res.status(409).json({ error: 'This order ID already exists for your store' });
     }
     if (err.name === 'ValidationError' || err.name === 'CastError') {
       return res.status(400).json({ error: err.message });
     }
-    // Log error type/message only; never log request bodies or phone numbers.
+    // Log error type/message only; never log request bodies, passwords, or phone numbers.
     console.error('Unhandled API error:', err.name, err.message);
     res.status(500).json({ error: 'Server error' });
   });

@@ -6,8 +6,9 @@ export const STATUSES = ['pending', 'delivered', 'refused'];
 export const LEVELS = ['low', 'medium', 'high'];
 
 const orderSchema = new mongoose.Schema({
-  orderId: { type: String, required: true, trim: true, unique: true },
-  phone: { type: String, required: true, trim: true, index: true },
+  storeId: { type: mongoose.Schema.Types.ObjectId, ref: 'Store', required: true, index: true },
+  orderId: { type: String, required: true, trim: true },
+  phone: { type: String, required: true, trim: true },
   address: { type: String, required: true, trim: true },
   pincode: { type: String, required: true, trim: true },
   amount: {
@@ -26,11 +27,16 @@ const orderSchema = new mongoose.Schema({
   reasons: { type: [String], default: [] },
 }, { timestamps: true });
 
+// Order IDs are unique per store, not globally.
+orderSchema.index({ storeId: 1, orderId: 1 }, { unique: true });
+// Fast customer history lookup scoped to one store.
+orderSchema.index({ storeId: 1, phone: 1, status: 1 });
+
 export const Order = mongoose.model('Order', orderSchema);
 
-// Never return the raw phone number to clients or UI screens.
+// Never return the raw phone number or internal fields to clients.
 export function serializeOrder(doc) {
   const o = typeof doc.toObject === 'function' ? doc.toObject() : doc;
-  const { phone, __v, ...rest } = o;
+  const { phone, storeId, __v, ...rest } = o;
   return { ...rest, phoneMasked: maskPhone(phone) };
 }
