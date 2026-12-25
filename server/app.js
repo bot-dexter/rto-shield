@@ -283,7 +283,7 @@ export function createApp({
     }
     const job = await Job.findOneAndUpdate(
       { _id: req.params.id, storeId: req.storeId, status: 'dead' },
-      { $set: { status: 'queued', attempts: 0, nextRunAt: new Date(), lastError: '' } },
+      { $set: { status: 'queued', attempts: 0, nextRunAt: new Date(), lockedAt: null, lastError: '' } },
       { returnDocument: 'after' },
     );
     if (!job) return res.status(404).json({ error: 'Failed job not found' });

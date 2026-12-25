@@ -7,7 +7,7 @@ import { Job } from './models/Job.js';
 import { Order } from './models/Order.js';
 import { Store } from './models/Store.js';
 import { WebhookEvent } from './models/WebhookEvent.js';
-import { processNextJob } from './queue.js';
+import { processNextJob, reclaimStaleJobs } from './queue.js';
 import { signWebhookPayload } from './webhook.js';
 
 // Synthetic test data only; uses a dedicated test DB and deletes only its own created records.
@@ -645,4 +645,63 @@ test('webhook enforces HMAC signature, replay window, and idempotency, and queue
   const jobsB = await api('/api/jobs', { cookie: storeBCookie });
   assert.equal(jobsB.status, 200);
   assert.ok(jobsB.data.every(j => j.orderId !== highRiskPayload.orderId));
+});
+
+test('reclaimStaleJobs recovers orphaned processing jobs and marks exhausted ones dead', async () => {
+  const mkHighCod = async suffix => {
+    const res = await createOrder(storeACookie, suffix, { pincode: '000999', amount: 2500, payment: 'COD' });
+    assert.equal(res.status, 201);
+    return Job.findOne({ orderRef: res.data._id });
+  };
+
+  const now = new Date();
+  const staleTime = new Date(now.getTime() - 120_000);
+  const freshTime = new Date(now.getTime() - 5_000);
+
+  const staleRetryable = await mkHighCod('stale-retry');
+  const staleExhausted = await mkHighCod('stale-dead');
+  const freshActive = await mkHighCod('fresh-active');
+
+  await Job.findByIdAndUpdate(staleRetryable._id, {
+    $set: { status: 'processing', attempts: 1, maxAttempts: 3, lockedAt: staleTime },
+  });
+  await Job.findByIdAndUpdate(staleExhausted._id, {
+    $set: { status: 'processing', attempts: 3, maxAttempts: 3, lockedAt: staleTime },
+  });
+  await Job.findByIdAndUpdate(freshActive._id, {
+    $set: { status: 'processing', attempts: 1, maxAttempts: 3, lockedAt: freshTime },
+  });
+
+  const recovered = await reclaimStaleJobs({ now, lockTimeoutMs: 60_000, storeId: storeAInfo.id });
+  assert.equal(recovered.requeued, 1);
+  assert.equal(recovered.markedDead, 1);
+
+  const retryDoc = await Job.findById(staleRetryable._id).lean();
+  const deadDoc = await Job.findById(staleExhausted._id).lean();
+  const freshDoc = await Job.findById(freshActive._id).lean();
+
+  assert.equal(retryDoc.status, 'queued');
+  assert.equal(retryDoc.lockedAt, null);
+  assert.match(retryDoc.lastError, /stale processing/i);
+
+  assert.equal(deadDoc.status, 'dead');
+  assert.equal(deadDoc.lockedAt, null);
+  assert.match(deadDoc.lastError, /max attempts/i);
+
+  assert.equal(freshDoc.status, 'processing');
+
+  // Reclaimed job can now be processed cleanly to "sent".
+  await Job.updateMany(
+    { storeId: storeAInfo.id, _id: { $ne: staleRetryable._id }, status: 'queued' },
+    { $set: { nextRunAt: new Date(now.getTime() + 3600_000) } },
+  );
+  const done = await processNextJob({
+    provider: { async sendCodConfirmation() { return { messageId: 'mock_recovered' }; } },
+    now,
+    storeId: storeAInfo.id,
+  });
+  assert.equal(String(done._id), String(staleRetryable._id));
+  assert.equal(done.status, 'sent');
+  assert.equal(done.lockedAt, null);
+  assert.equal(done.providerMessageId, 'mock_recovered');
 });

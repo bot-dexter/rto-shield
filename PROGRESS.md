@@ -16,7 +16,12 @@ Project root: `D:\rto-shield\rto-shield` (inside workspace `D:\rto-shield`)
 - **Phase 4 — Analytics & rule backtest** (`f529107`).
 - **Phase 5 — Signed order webhook, idempotency, and MongoDB job queue with retries (mock provider)** (`76ec64c`).
 - **Phase 6 — Conditional Python scoring model: SKIPPED (insufficient real labelled data)** (`5a77600`).
-- **Post-Phase 7 hardening & polish**:
+- **Pre-deploy hardening (stale `processing` job recovery)**:
+  - Added `lockedAt` (indexed with `status`) to `server/models/Job.js` and `reclaimStaleJobs()` in `server/queue.js` (60s visibility timeout; re-queues jobs with remaining attempts, marks exhausted jobs `dead`, leaves active jobs untouched). `startWorker()` runs `reclaimStaleJobs()` immediately on startup and on every tick.
+  - Reset `lockedAt: null` on manual `POST /api/jobs/:id/retry` in `server/app.js`.
+  - Added `reclaimStaleJobs` integration test in `server/api.test.js`.
+  - Verified: `npm test` -> **37/37 pass** (3,300 ms); `client` `npm run build` -> pass (955 ms); secret/PII history scan clean (only `<user>:<password>` doc placeholder, synthetic `90000xxxxx`/`9876543210` phones, and `@example.test` emails).
+- **Post-Phase 7 hardening & polish** (`7d56a52`):
   - Upgraded `mongoose` from `^8.9.0` (resolved `8.24.15`) to `^9.13.6` (`npm audit`: **0 vulnerabilities**). Replaced deprecated `{ new: true }` with `{ returnDocument: 'after' }` in `server/app.js` and `server/queue.js`.
   - Polished `client/src/style.css` (card surfaces, clean dark/light theme tokens, pill status badges, tabular numbers, responsive form/panel layout).
 - **Phase 7 — README, architecture diagram, limitations, and deployment prep** (`5357171`).
