@@ -2,7 +2,9 @@
 
 RTO Shield helps small Indian D2C brands flag risky cash-on-delivery (COD) orders before dispatch, track return-to-origin (RTO) rates by pincode and product, backtest scoring rules against past outcomes, ingest store webhooks safely, and queue COD confirmation checks with retries.
 
-> **Status:** Built as a clean, interview-friendly MERN MVP using synthetic sample data and a mock messaging provider. No paid services are required or configured.
+> **Status:** Live MVP deployed on Render (free tier) + MongoDB Atlas (M0 free) at **https://rto-shield-zshf.onrender.com** (source: https://github.com/bot-dexter/rto-shield). Uses synthetic sample data and a mock messaging provider — no paid services are configured.
+>
+> *Note: Render's free web service sleeps after 15 minutes of inactivity; the first request after sleep can take ~30–60 seconds to wake up.*
 
 ## Architecture
 
@@ -138,4 +140,18 @@ If upgrading a database created before Phase 2, drop the legacy global unique `o
 - **Job queue recovery.** Jobs stuck in `processing` (after a worker crash or restart) are automatically reclaimed after 60 seconds (`lockedAt` visibility timeout) and either re-queued or marked `dead` if `maxAttempts` was reached.
 - **Stateless JWT logout & in-memory rate limiter.** Logout clears the `HttpOnly` cookie (copied tokens stay valid until 7-day expiry without a server-side revocation list). The built-in auth rate limiter lives in process memory; multi-instance deployments should use Redis or edge rate limiting.
 - **Dependency status.** `npm audit` reports `0` vulnerabilities after upgrading `mongoose` to `9.13.6`.
+
+## Live Verification Summary
+
+Verified end-to-end on `https://rto-shield-zshf.onrender.com` (2026-12-25) using strictly synthetic test stores (`LIVE-1798219960416`, `@example.test` emails, fake `90000xxxxx` phones):
+- `GET /api/health` → `200 {"status":"ok","db":"connected"}` with `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
+- `GET /` serves built React SPA; unknown `/api/*` returns JSON `404`; unauthenticated `/api/orders` returns `401`.
+- Signup (2 stores) sets `HttpOnly; Secure; SameSite=Lax` cookie; `GET /api/auth/me` authenticates properly.
+- CSV import (out-of-order dates, 1 duplicate, 2 invalid rows) imported `3`, flagged `1` duplicate and `2` rejected with no raw phone numbers exposed, and scored point-in-time (`20` / `60` / `60`, masked `XXXXXX0777`).
+- `GET /api/analytics?threshold=60` computed store-scoped summary & backtest (`completed=2`, `returnRate=50%`).
+- Signed order webhook rejected bad/cross-store HMAC signatures (`401`), accepted valid signed high-risk COD order (`201`, `jobEnqueued: true`), and returned `200 { duplicate: true }` on idempotency replay.
+- Live background worker processed the confirmation job to `sent` (`mock_ff4ae27ed85d`, `attempts=1`).
+- Multi-store isolation confirmed: Store B created the same `orderId` (`201`), got `404` on cross-store `PATCH`, saw zero history/analytics/job leak, and did not inherit Store A's refused history.
+
+*(Not yet tested live with real customer data or crash-injection — stale `processing` recovery is verified by local integration test `reclaimStaleJobs` in `server/api.test.js`.)*
 - **Privacy note.** Never commit `.env` or real customer exports. Raw phone numbers are normalized in MongoDB for history matching and masked everywhere else (`phoneMasked`).
