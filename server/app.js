@@ -11,17 +11,52 @@ import {
   verifyPassword,
   verifyToken,
 } from './auth.js';
+import { parseOrderDate } from './csv.js';
 import { importOrdersFromCsv } from './csvImport.js';
+import { Job, serializeJob } from './models/Job.js';
 import { Order, PAYMENTS, STATUSES, LEVELS, serializeOrder } from './models/Order.js';
 import { Store, serializeStore } from './models/Store.js';
+import { WebhookEvent } from './models/WebhookEvent.js';
 import { isValidPhone, normalizePhone } from './phone.js';
+import { enqueueCodConfirmation } from './queue.js';
 import { scoreOrder } from './score.js';
+import { generateWebhookSecret, maskSecret, verifyWebhookSignature } from './webhook.js';
 
 const ORDER_LIST_LIMIT = 100;
+const JOB_LIST_LIMIT = 50;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function readString(value) {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function parseOrderInput(body) {
+  const b = body && typeof body === 'object' ? body : {};
+  const orderId = readString(b.orderId);
+  const phone = normalizePhone(b.phone);
+  const address = readString(b.address);
+  const pincode = readString(b.pincode);
+  const product = readString(b.product).slice(0, 120);
+  const payment = readString(b.payment).toUpperCase();
+  const amount = b.amount === '' || b.amount === null || b.amount === undefined
+    ? NaN
+    : Number(b.amount);
+
+  if (!orderId) return { error: 'Order ID is required' };
+  if (!isValidPhone(phone)) return { error: 'Phone must contain 10 to 15 digits' };
+  if (!address) return { error: 'Address is required' };
+  if (!pincode) return { error: 'Pincode is required' };
+  if (!Number.isFinite(amount) || amount < 1) return { error: 'Amount must be a number of at least 1' };
+  if (!PAYMENTS.includes(payment)) return { error: 'Payment must be COD or PREPAID' };
+
+  let orderedAt = new Date();
+  if (b.orderedAt !== undefined && readString(b.orderedAt) !== '') {
+    const parsed = parseOrderDate(readString(b.orderedAt));
+    if (!parsed) return { error: 'Invalid order date (use ISO or DD/MM/YYYY)' };
+    orderedAt = parsed;
+  }
+
+  return { data: { orderId, phone, address, pincode, product, amount, payment, orderedAt } };
 }
 
 export function createApp({ jwtSecret } = {}) {
@@ -32,9 +67,16 @@ export function createApp({ jwtSecret } = {}) {
   const app = express();
   const smallJson = express.json({ limit: '100kb' });
   const csvJson = express.json({ limit: '2mb' });
+  const webhookJson = express.json({
+    limit: '100kb',
+    verify: (req, _res, buf) => {
+      req.rawBody = Buffer.from(buf);
+    },
+  });
 
   app.use((req, res, next) => {
     if (req.path === '/api/orders/import') return csvJson(req, res, next);
+    if (req.path.startsWith('/api/webhooks/')) return webhookJson(req, res, next);
     return smallJson(req, res, next);
   });
 
@@ -56,6 +98,17 @@ export function createApp({ jwtSecret } = {}) {
   function startSession(res, store) {
     const token = signToken({ sub: String(store._id) }, jwtSecret, SESSION_TTL_SECONDS);
     res.cookie(SESSION_COOKIE, token, { ...cookieOptions(), maxAge: SESSION_TTL_SECONDS * 1000 });
+  }
+
+  async function createScoredOrder({ storeId, data, source }) {
+    const [refused, delivered] = await Promise.all([
+      Order.countDocuments({ storeId, phone: data.phone, status: 'refused' }),
+      Order.countDocuments({ storeId, phone: data.phone, status: 'delivered' }),
+    ]);
+    const risk = scoreOrder(data, { refused, delivered });
+    const order = await Order.create({ storeId, ...data, source, ...risk });
+    const job = await enqueueCodConfirmation({ storeId, order });
+    return { order, jobEnqueued: Boolean(job) };
   }
 
   app.get('/api/health', (_req, res) => {
@@ -116,6 +169,108 @@ export function createApp({ jwtSecret } = {}) {
     res.json({ store: serializeStore(req.store) });
   });
 
+  app.get('/api/webhook/settings', requireAuth, async (req, res) => {
+    const store = await Store.findById(req.storeId).select('+webhookSecret').lean();
+    res.json({
+      configured: Boolean(store?.webhookSecret),
+      endpoint: `/api/webhooks/orders/${req.storeId}`,
+      secretHint: maskSecret(store?.webhookSecret),
+    });
+  });
+
+  app.post('/api/webhook/secret/rotate', requireAuth, async (req, res) => {
+    const secret = generateWebhookSecret();
+    await Store.findByIdAndUpdate(req.storeId, { webhookSecret: secret });
+    // Returned ONCE on rotation; subsequent GET /api/webhook/settings returns only a masked hint.
+    res.json({
+      configured: true,
+      endpoint: `/api/webhooks/orders/${req.storeId}`,
+      secretHint: maskSecret(secret),
+      secret,
+    });
+  });
+
+  app.post('/api/webhooks/orders/:storeId', async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.storeId)) {
+      return res.status(401).json({ error: 'Invalid webhook signature' });
+    }
+    const store = await Store.findById(req.params.storeId).select('+webhookSecret').lean();
+    if (!store?.webhookSecret) {
+      return res.status(401).json({ error: 'Invalid webhook signature' });
+    }
+
+    const sigCheck = verifyWebhookSignature({
+      rawBody: req.rawBody,
+      timestampHeader: req.get('X-RTO-Timestamp'),
+      signatureHeader: req.get('X-RTO-Signature'),
+      secret: store.webhookSecret,
+    });
+    if (!sigCheck.ok) {
+      return res.status(401).json({ error: sigCheck.error });
+    }
+
+    const eventId = readString(req.get('X-Idempotency-Key')) || readString(req.body?.eventId);
+    if (!eventId || eventId.length > 128) {
+      return res.status(400).json({ error: 'Missing or invalid X-Idempotency-Key (or body.eventId)' });
+    }
+
+    const parsed = parseOrderInput(req.body);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+    let eventDoc;
+    try {
+      eventDoc = await WebhookEvent.create({
+        storeId: store._id,
+        eventId,
+        orderId: parsed.data.orderId,
+        status: 'processing',
+      });
+    } catch (err) {
+      if (err.code === 11000) {
+        return res.status(200).json({ duplicate: true, eventId });
+      }
+      throw err;
+    }
+
+    try {
+      const { order, jobEnqueued } = await createScoredOrder({
+        storeId: store._id,
+        data: parsed.data,
+        source: 'webhook',
+      });
+      await WebhookEvent.findByIdAndUpdate(eventDoc._id, { status: 'processed' });
+      return res.status(201).json({ duplicate: false, order: serializeOrder(order), jobEnqueued });
+    } catch (err) {
+      if (err.code === 11000) {
+        await WebhookEvent.findByIdAndUpdate(eventDoc._id, { status: 'processed' });
+        return res.status(200).json({ duplicate: true, eventId, reason: 'order_already_exists' });
+      }
+      // Release the processing lock so a genuine retry can succeed after transient errors.
+      await WebhookEvent.findByIdAndDelete(eventDoc._id).catch(() => {});
+      throw err;
+    }
+  });
+
+  app.get('/api/jobs', requireAuth, async (req, res) => {
+    const jobs = await Job.find({ storeId: req.storeId })
+      .sort({ createdAt: -1 })
+      .limit(JOB_LIST_LIMIT);
+    res.json(jobs.map(serializeJob));
+  });
+
+  app.post('/api/jobs/:id/retry', requireAuth, async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid job ID' });
+    }
+    const job = await Job.findOneAndUpdate(
+      { _id: req.params.id, storeId: req.storeId, status: 'dead' },
+      { $set: { status: 'queued', attempts: 0, nextRunAt: new Date(), lastError: '' } },
+      { new: true },
+    );
+    if (!job) return res.status(404).json({ error: 'Failed job not found' });
+    res.json(serializeJob(job));
+  });
+
   app.get('/api/analytics', requireAuth, async (req, res) => {
     let threshold = DEFAULT_THRESHOLD;
     if (req.query.threshold !== undefined) {
@@ -152,42 +307,13 @@ export function createApp({ jwtSecret } = {}) {
   });
 
   app.post('/api/orders', requireAuth, async (req, res) => {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const orderId = readString(body.orderId);
-    const phone = normalizePhone(body.phone);
-    const address = readString(body.address);
-    const pincode = readString(body.pincode);
-    const product = readString(body.product).slice(0, 120);
-    const payment = readString(body.payment).toUpperCase();
-    const amount = body.amount === '' || body.amount === null || body.amount === undefined
-      ? NaN
-      : Number(body.amount);
+    const parsed = parseOrderInput(req.body);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
 
-    if (!orderId) return res.status(400).json({ error: 'Order ID is required' });
-    if (!isValidPhone(phone)) return res.status(400).json({ error: 'Phone must contain 10 to 15 digits' });
-    if (!address) return res.status(400).json({ error: 'Address is required' });
-    if (!pincode) return res.status(400).json({ error: 'Pincode is required' });
-    if (!Number.isFinite(amount) || amount < 1) return res.status(400).json({ error: 'Amount must be a number of at least 1' });
-    if (!PAYMENTS.includes(payment)) return res.status(400).json({ error: 'Payment must be COD or PREPAID' });
-
-    const [refused, delivered] = await Promise.all([
-      Order.countDocuments({ storeId: req.storeId, phone, status: 'refused' }),
-      Order.countDocuments({ storeId: req.storeId, phone, status: 'delivered' }),
-    ]);
-
-    const risk = scoreOrder({ orderId, phone, address, pincode, amount, payment }, { refused, delivered });
-    const order = await Order.create({
+    const { order } = await createScoredOrder({
       storeId: req.storeId,
-      orderId,
-      phone,
-      address,
-      pincode,
-      product,
-      amount,
-      payment,
+      data: parsed.data,
       source: 'manual',
-      orderedAt: new Date(),
-      ...risk,
     });
     res.status(201).json(serializeOrder(order));
   });
@@ -250,7 +376,7 @@ export function createApp({ jwtSecret } = {}) {
     if (err.name === 'ValidationError' || err.name === 'CastError') {
       return res.status(400).json({ error: err.message });
     }
-    // Log error type/message only; never log request bodies, passwords, or phone numbers.
+    // Log error type/message only; never log request bodies, passwords, secrets, or phone numbers.
     console.error('Unhandled API error:', err.name, err.message);
     res.status(500).json({ error: 'Server error' });
   });

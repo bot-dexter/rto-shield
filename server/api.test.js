@@ -3,8 +3,12 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
 import { createApp } from './app.js';
+import { Job } from './models/Job.js';
 import { Order } from './models/Order.js';
 import { Store } from './models/Store.js';
+import { WebhookEvent } from './models/WebhookEvent.js';
+import { processNextJob } from './queue.js';
+import { signWebhookPayload } from './webhook.js';
 
 // Synthetic test data only; uses a dedicated test DB and deletes only its own created records.
 const TEST_MONGO_URL = process.env.TEST_MONGO_URL || 'mongodb://127.0.0.1:27017/rto_shield_test_p2';
@@ -32,9 +36,12 @@ before(async () => {
 
 after(async () => {
   if (createdOrderIds.length > 0) {
+    await Job.deleteMany({ orderRef: { $in: createdOrderIds } });
     await Order.deleteMany({ _id: { $in: createdOrderIds } });
   }
   if (createdStoreIds.length > 0) {
+    await WebhookEvent.deleteMany({ storeId: { $in: createdStoreIds } });
+    await Job.deleteMany({ storeId: { $in: createdStoreIds } });
     await Store.deleteMany({ _id: { $in: createdStoreIds } });
   }
   await new Promise(resolve => server.close(resolve));
@@ -478,4 +485,159 @@ test('GET /api/analytics returns store-scoped pincode/product return rates and e
   // Ensure Store B's analytics do NOT leak Store C's orders.
   const rB = await api('/api/analytics', { cookie: storeBCookie });
   assert.equal(rB.data.byPincode.find(p => p.pincode === '000111'), undefined);
+});
+
+test('webhook enforces HMAC signature, replay window, and idempotency, and queues COD jobs with retries', async () => {
+  // Store A rotates webhook secret; GET settings never reveals plaintext secret.
+  const rotateA = await api('/api/webhook/secret/rotate', { method: 'POST', cookie: storeACookie });
+  assert.equal(rotateA.status, 200);
+  assert.ok(rotateA.data.secret && rotateA.data.secret.length >= 64);
+  const settingsA = await api('/api/webhook/settings', { cookie: storeACookie });
+  assert.equal(settingsA.status, 200);
+  assert.equal(settingsA.data.configured, true);
+  assert.equal(settingsA.data.secret, undefined);
+
+  const rotateB = await api('/api/webhook/secret/rotate', { method: 'POST', cookie: storeBCookie });
+  assert.equal(rotateB.status, 200);
+
+  const sendSigned = (storeId, secret, payload, { eventId, tsOffset = 0, sigOverride, rawOverride } = {}) => {
+    const rawBody = rawOverride ?? JSON.stringify(payload);
+    const ts = String(Math.floor(Date.now() / 1000) + tsOffset);
+    const sig = sigOverride ?? signWebhookPayload({ rawBody, timestamp: ts, secret });
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-RTO-Timestamp': ts,
+      'X-RTO-Signature': sig,
+    };
+    if (eventId) headers['X-Idempotency-Key'] = eventId;
+    return api(`/api/webhooks/orders/${storeId}`, { method: 'POST', rawBody, headers });
+  };
+
+  // High-risk COD webhook payload (COD 20 + high value 15 + bad pin 25 = 60 -> high!).
+  const highRiskPayload = {
+    orderId: `${RUN_ID}-WH-HIGH-1`,
+    phone: '+91 90000-55555',
+    address: '12, Second Floor, Main Market Road, Delhi',
+    pincode: '000999',
+    amount: 2500,
+    payment: 'COD',
+    product: 'Watch',
+  };
+
+  // Auth/signature checks: wrong secret (Store B), bad signature, tampered body, stale timestamp.
+  assert.equal((await sendSigned(storeAInfo.id, rotateB.data.secret, highRiskPayload, { eventId: 'evt-bad-store' })).status, 401);
+  assert.equal((await sendSigned(storeAInfo.id, rotateA.data.secret, highRiskPayload, { eventId: 'evt-bad-sig', sigOverride: '0'.repeat(64) })).status, 401);
+  assert.equal((await sendSigned(storeAInfo.id, rotateA.data.secret, highRiskPayload, { eventId: 'evt-stale', tsOffset: -600 })).status, 401);
+  const tamperedRaw = JSON.stringify({ ...highRiskPayload, amount: 1 });
+  const goodTs = String(Math.floor(Date.now() / 1000));
+  const origSig = signWebhookPayload({ rawBody: JSON.stringify(highRiskPayload), timestamp: goodTs, secret: rotateA.data.secret });
+  assert.equal((await api(`/api/webhooks/orders/${storeAInfo.id}`, {
+    method: 'POST',
+    rawBody: tamperedRaw,
+    headers: { 'Content-Type': 'application/json', 'X-RTO-Timestamp': goodTs, 'X-RTO-Signature': origSig, 'X-Idempotency-Key': 'evt-tamper' },
+  })).status, 401);
+
+  // Missing idempotency key -> 400.
+  assert.equal((await sendSigned(storeAInfo.id, rotateA.data.secret, highRiskPayload)).status, 400);
+
+  // Valid signed webhook creates order + queues 1 COD confirmation job.
+  const ok1 = await sendSigned(storeAInfo.id, rotateA.data.secret, highRiskPayload, { eventId: `${RUN_ID}-evt-1` });
+  assert.equal(ok1.status, 201);
+  assert.equal(ok1.data.duplicate, false);
+  assert.equal(ok1.data.order.source, 'webhook');
+  assert.equal(ok1.data.order.score, 60);
+  assert.equal(ok1.data.order.phone, undefined);
+  assert.equal(ok1.data.jobEnqueued, true);
+  createdOrderIds.push(ok1.data.order._id);
+
+  // Replaying same idempotency key returns 200 duplicate:true and creates no extra order/job.
+  const dup1 = await sendSigned(storeAInfo.id, rotateA.data.secret, highRiskPayload, { eventId: `${RUN_ID}-evt-1` });
+  assert.equal(dup1.status, 200);
+  assert.equal(dup1.data.duplicate, true);
+  assert.equal(await Job.countDocuments({ orderRef: ok1.data.order._id }), 1);
+
+  // Low-risk PREPAID webhook order does NOT enqueue a COD confirmation job.
+  const prepaidWh = await sendSigned(
+    storeAInfo.id,
+    rotateA.data.secret,
+    { ...highRiskPayload, orderId: `${RUN_ID}-WH-PREPAID`, payment: 'PREPAID' },
+    { eventId: `${RUN_ID}-evt-prepaid` },
+  );
+  assert.equal(prepaidWh.status, 201);
+  assert.equal(prepaidWh.data.jobEnqueued, false);
+  createdOrderIds.push(prepaidWh.data.order._id);
+
+  // Worker retry test: fail twice with backoff, succeed on attempt 3; verify masked phone sent to provider.
+  let calls = 0;
+  let seenPhoneMasked = '';
+  const flakyProvider = {
+    async sendCodConfirmation({ phoneMasked }) {
+      calls++;
+      seenPhoneMasked = phoneMasked;
+      if (calls < 3) throw new Error('Simulated timeout');
+      return { messageId: 'mock_test_ok' };
+    },
+  };
+
+  // Run scoped strictly to Store A so we only process this store's jobs.
+  const targetJob = await Job.findOne({ orderRef: ok1.data.order._id });
+  assert.ok(targetJob);
+  // Push any unrelated Store A jobs temporarily out of the way by targeting just after checking count:
+  await Job.updateMany(
+    { storeId: storeAInfo.id, _id: { $ne: targetJob._id }, status: 'queued' },
+    { $set: { nextRunAt: new Date(Date.now() + 3600_000) } },
+  );
+
+  const t0 = new Date();
+  const a1 = await processNextJob({ provider: flakyProvider, now: t0, backoffBaseMs: 1000, storeId: storeAInfo.id });
+  assert.equal(a1.status, 'queued');
+  assert.equal(a1.attempts, 1);
+  assert.equal(a1.nextRunAt.getTime() - t0.getTime(), 1000);
+  assert.match(a1.lastError, /Simulated timeout/);
+
+  // Before backoff elapses, worker must NOT claim it again.
+  assert.equal(await processNextJob({ provider: flakyProvider, now: new Date(t0.getTime() + 500), backoffBaseMs: 1000, storeId: storeAInfo.id }), null);
+
+  const t1 = new Date(t0.getTime() + 1000);
+  const a2 = await processNextJob({ provider: flakyProvider, now: t1, backoffBaseMs: 1000, storeId: storeAInfo.id });
+  assert.equal(a2.status, 'queued');
+  assert.equal(a2.attempts, 2);
+  assert.equal(a2.nextRunAt.getTime() - t1.getTime(), 2000);
+
+  const t2 = new Date(t1.getTime() + 2000);
+  const a3 = await processNextJob({ provider: flakyProvider, now: t2, backoffBaseMs: 1000, storeId: storeAInfo.id });
+  assert.equal(a3.status, 'sent');
+  assert.equal(a3.attempts, 3);
+  assert.equal(a3.providerMessageId, 'mock_test_ok');
+  assert.equal(seenPhoneMasked, 'XXXXXX5555');
+
+  // Dead job + retry endpoint test (Store B cannot retry Store A's job -> 404).
+  const wh2 = await sendSigned(
+    storeAInfo.id,
+    rotateA.data.secret,
+    { ...highRiskPayload, orderId: `${RUN_ID}-WH-DEAD` },
+    { eventId: `${RUN_ID}-evt-dead` },
+  );
+  assert.equal(wh2.status, 201);
+  createdOrderIds.push(wh2.data.order._id);
+  const alwaysFail = { async sendCodConfirmation() { throw new Error('Provider down'); } };
+  let stepTime = new Date();
+  for (let i = 0; i < 3; i++) {
+    const j = await processNextJob({ provider: alwaysFail, now: stepTime, backoffBaseMs: 100, storeId: storeAInfo.id });
+    if (i < 2) stepTime = new Date(j.nextRunAt.getTime());
+    else assert.equal(j.status, 'dead');
+  }
+  const deadJob = await Job.findOne({ orderRef: wh2.data.order._id }).lean();
+  assert.equal(deadJob.status, 'dead');
+
+  assert.equal((await api(`/api/jobs/${deadJob._id}/retry`, { method: 'POST', cookie: storeBCookie })).status, 404);
+  const retried = await api(`/api/jobs/${deadJob._id}/retry`, { method: 'POST', cookie: storeACookie });
+  assert.equal(retried.status, 200);
+  assert.equal(retried.data.status, 'queued');
+  assert.equal(retried.data.attempts, 0);
+
+  // Store B's jobs list never reveals Store A's jobs.
+  const jobsB = await api('/api/jobs', { cookie: storeBCookie });
+  assert.equal(jobsB.status, 200);
+  assert.ok(jobsB.data.every(j => j.orderId !== highRiskPayload.orderId));
 });

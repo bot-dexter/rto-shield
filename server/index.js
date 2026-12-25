@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import mongoose from 'mongoose';
 import { createApp } from './app.js';
 import { Order } from './models/Order.js';
+import { createMockProvider, startWorker } from './queue.js';
 
 if (existsSync('.env') && typeof process.loadEnvFile === 'function') {
   process.loadEnvFile('.env');
@@ -41,9 +42,11 @@ try {
 }
 
 const app = createApp({ jwtSecret });
+const worker = startWorker({ provider: createMockProvider() });
 const server = app.listen(PORT, () => console.log(`API on http://localhost:${PORT}`));
 
 async function shutdown() {
+  worker.stop();
   server.close(async () => {
     await mongoose.disconnect();
     process.exit(0);

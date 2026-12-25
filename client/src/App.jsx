@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import AnalyticsPanel from './AnalyticsPanel.jsx';
 import ImportPanel from './ImportPanel.jsx';
+import WebhookJobsPanel from './WebhookJobsPanel.jsx';
 
 const emptyOrder = { orderId: '', phone: '', address: '', pincode: '', product: '', amount: '', payment: 'COD' };
 const emptyAuth = { storeName: '', email: '', password: '' };
@@ -232,6 +233,8 @@ export default function App() {
 
       <AnalyticsPanel call={call} refreshKey={refreshKey} />
 
+      <WebhookJobsPanel call={call} refreshKey={refreshKey} />
+
       {error && <p role="alert" className="error">{error}</p>}
       {loading && <p>Loading orders...</p>}
       {!loading && !orders.length && <p>No orders yet. Add one above or import a CSV to see risk scores.</p>}
@@ -244,7 +247,7 @@ export default function App() {
               {o.product ? `, ${o.product}` : ''}
               {o.phoneMasked ? `, ${o.phoneMasked}` : ''}
               {o.orderedAt ? ` · ${new Date(o.orderedAt).toLocaleDateString('en-IN')}` : ''}
-              {o.source === 'csv' ? ' [CSV]' : ''}
+              {o.source === 'csv' ? ' [CSV]' : o.source === 'webhook' ? ' [Webhook]' : ''}
               <small>{o.level} risk: {o.reasons.join(', ')}</small>
             </div>
             <select

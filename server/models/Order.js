@@ -4,7 +4,7 @@ import { maskPhone } from '../phone.js';
 export const PAYMENTS = ['COD', 'PREPAID'];
 export const STATUSES = ['pending', 'delivered', 'refused'];
 export const LEVELS = ['low', 'medium', 'high'];
-export const SOURCES = ['manual', 'csv'];
+export const SOURCES = ['manual', 'csv', 'webhook'];
 
 const orderSchema = new mongoose.Schema({
   storeId: { type: mongoose.Schema.Types.ObjectId, ref: 'Store', required: true, index: true },

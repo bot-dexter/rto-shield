@@ -11,6 +11,7 @@ const storeSchema = new mongoose.Schema({
     match: [/^[^\s@]+@[^\s@]+\.[^\s@]+$/, 'Valid email is required'],
   },
   passwordHash: { type: String, required: true, select: false },
+  webhookSecret: { type: String, default: null, select: false },
 }, { timestamps: true });
 
 export const Store = mongoose.model('Store', storeSchema);

@@ -24,6 +24,13 @@ form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)
 .warning-note { color: #d99a00; }
 .breakdown-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
 .breakdown-grid h3 { margin: 0 0 .35rem; font-size: 1rem; }
+.webhook-box { display: flex; flex-direction: column; gap: .45rem; }
+.secret-reveal { padding: .5rem; border: 1px dashed #d99a00; border-radius: 4px; word-break: break-all; }
+.job-badge { display: inline-block; padding: .1rem .4rem; border-radius: 4px; font-size: .85rem; background: #8883; }
+.job-badge.sent { background: #2e8b5733; }
+.job-badge.dead { background: #c6282833; }
+.job-badge.queued { background: #d99a0033; }
+code { font-size: .9em; }
 .secondary { opacity: .85; }
 .import-body { margin-top: .75rem; display: flex; flex-direction: column; gap: .65rem; }
 .mapping-form { display: flex; flex-direction: column; gap: .6rem; }
