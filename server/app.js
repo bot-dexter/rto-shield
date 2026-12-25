@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import express from 'express';
 import mongoose from 'mongoose';
 import { DEFAULT_THRESHOLD, getStoreAnalytics } from './analytics.js';
@@ -19,6 +21,7 @@ import { Store, serializeStore } from './models/Store.js';
 import { WebhookEvent } from './models/WebhookEvent.js';
 import { isValidPhone, normalizePhone } from './phone.js';
 import { enqueueCodConfirmation } from './queue.js';
+import { createRateLimiter } from './rateLimit.js';
 import { scoreOrder } from './score.js';
 import { generateWebhookSecret, maskSecret, verifyWebhookSignature } from './webhook.js';
 
@@ -59,12 +62,28 @@ function parseOrderInput(body) {
   return { data: { orderId, phone, address, pincode, product, amount, payment, orderedAt } };
 }
 
-export function createApp({ jwtSecret } = {}) {
+export function createApp({
+  jwtSecret,
+  clientDistDir,
+  trustProxy = false,
+  authRateLimit = { windowMs: 15 * 60 * 1000, max: 30 },
+} = {}) {
   if (!jwtSecret || jwtSecret.length < 32) {
     throw new Error('createApp requires a jwtSecret of at least 32 characters');
   }
 
   const app = express();
+  app.disable('x-powered-by');
+  if (trustProxy) app.set('trust proxy', 1);
+
+  app.use((_req, res, next) => {
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('X-Frame-Options', 'DENY');
+    res.set('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
+  const authLimiter = createRateLimiter(authRateLimit);
   const smallJson = express.json({ limit: '100kb' });
   const csvJson = express.json({ limit: '2mb' });
   const webhookJson = express.json({
@@ -119,7 +138,7 @@ export function createApp({ jwtSecret } = {}) {
     });
   });
 
-  app.post('/api/auth/signup', async (req, res) => {
+  app.post('/api/auth/signup', authLimiter, async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const storeName = readString(body.storeName);
     const email = readString(body.email).toLowerCase();
@@ -141,7 +160,7 @@ export function createApp({ jwtSecret } = {}) {
     res.status(201).json({ store: serializeStore(store) });
   });
 
-  app.post('/api/auth/login', async (req, res) => {
+  app.post('/api/auth/login', authLimiter, async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const email = readString(body.email).toLowerCase();
     const password = typeof body.password === 'string' ? body.password : '';
@@ -356,6 +375,14 @@ export function createApp({ jwtSecret } = {}) {
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Not found' });
   });
+
+  // Optional single-origin static serving for production deployments.
+  if (clientDistDir && existsSync(path.join(clientDistDir, 'index.html'))) {
+    app.use(express.static(clientDistDir));
+    app.get('/{*splat}', (_req, res) => {
+      res.sendFile(path.join(clientDistDir, 'index.html'));
+    });
+  }
 
   app.use((err, _req, res, _next) => {
     if (err.type === 'entity.parse.failed') {

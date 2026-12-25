@@ -87,10 +87,15 @@ async function createOrder(cookie, suffix, overrides = {}) {
   return res;
 }
 
-test('GET /api/health reports database connected (public)', async () => {
-  const { status, data } = await api('/api/health');
-  assert.equal(status, 200);
+test('GET /api/health reports database connected (public) and sets security headers', async () => {
+  const res = await fetch(`${baseUrl}/api/health`);
+  const data = await res.json();
+  assert.equal(res.status, 200);
   assert.deepEqual(data, { status: 'ok', db: 'connected' });
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(res.headers.get('x-frame-options'), 'DENY');
+  assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(res.headers.get('x-powered-by'), null);
 });
 
 test('protected endpoints reject unauthenticated requests with 401', async () => {

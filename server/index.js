@@ -1,9 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
 import { createApp } from './app.js';
 import { Order } from './models/Order.js';
 import { createMockProvider, startWorker } from './queue.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 if (existsSync('.env') && typeof process.loadEnvFile === 'function') {
   process.loadEnvFile('.env');
@@ -41,12 +45,21 @@ try {
   // Collection may not exist yet on a fresh database.
 }
 
-const app = createApp({ jwtSecret });
+const clientDistCandidate = path.resolve(__dirname, '../client/dist');
+const clientDistDir = isProd && existsSync(path.join(clientDistCandidate, 'index.html'))
+  ? clientDistCandidate
+  : undefined;
+
+const app = createApp({ jwtSecret, clientDistDir, trustProxy: isProd });
 const worker = startWorker({ provider: createMockProvider() });
-const server = app.listen(PORT, () => console.log(`API on http://localhost:${PORT}`));
+const server = app.listen(PORT, () => {
+  console.log(`API on http://localhost:${PORT}${clientDistDir ? ' (serving client/dist)' : ''}`);
+});
 
 async function shutdown() {
   worker.stop();
+  const forceExit = setTimeout(() => process.exit(1), 5000);
+  forceExit.unref?.();
   server.close(async () => {
     await mongoose.disconnect();
     process.exit(0);
