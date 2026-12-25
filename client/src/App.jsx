@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import AnalyticsPanel from './AnalyticsPanel.jsx';
 import ImportPanel from './ImportPanel.jsx';
 
 const emptyOrder = { orderId: '', phone: '', address: '', pincode: '', product: '', amount: '', payment: 'COD' };
@@ -19,6 +20,7 @@ export default function App() {
   const [authForm, setAuthForm] = useState(emptyAuth);
 
   const [orders, setOrders] = useState([]);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [form, setForm] = useState(emptyOrder);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -47,7 +49,10 @@ export default function App() {
   const loadOrders = () => {
     setLoading(true);
     return call('/api/orders')
-      .then(setOrders)
+      .then(list => {
+        setOrders(list);
+        setRefreshKey(k => k + 1);
+      })
       .catch(e => {
         if (e.status !== 401) setError(e.message);
       })
@@ -224,6 +229,8 @@ export default function App() {
       </form>
 
       <ImportPanel call={call} onImported={loadOrders} busy={busy} setBusy={setBusy} setError={setError} />
+
+      <AnalyticsPanel call={call} refreshKey={refreshKey} />
 
       {error && <p role="alert" className="error">{error}</p>}
       {loading && <p>Loading orders...</p>}

@@ -1,5 +1,6 @@
 import express from 'express';
 import mongoose from 'mongoose';
+import { DEFAULT_THRESHOLD, getStoreAnalytics } from './analytics.js';
 import {
   SESSION_COOKIE,
   SESSION_TTL_SECONDS,
@@ -113,6 +114,31 @@ export function createApp({ jwtSecret } = {}) {
 
   app.get('/api/auth/me', requireAuth, (req, res) => {
     res.json({ store: serializeStore(req.store) });
+  });
+
+  app.get('/api/analytics', requireAuth, async (req, res) => {
+    let threshold = DEFAULT_THRESHOLD;
+    if (req.query.threshold !== undefined) {
+      const raw = readString(req.query.threshold);
+      if (!/^\d+$/.test(raw)) {
+        return res.status(400).json({ error: 'Threshold must be an integer between 0 and 100' });
+      }
+      threshold = Number(raw);
+      if (threshold < 0 || threshold > 100) {
+        return res.status(400).json({ error: 'Threshold must be an integer between 0 and 100' });
+      }
+    }
+
+    let payment;
+    if (req.query.payment !== undefined && readString(req.query.payment).toUpperCase() !== 'ALL') {
+      payment = readString(req.query.payment).toUpperCase();
+      if (!PAYMENTS.includes(payment)) {
+        return res.status(400).json({ error: 'Payment filter must be ALL, COD, or PREPAID' });
+      }
+    }
+
+    const report = await getStoreAnalytics({ storeId: req.storeId, threshold, payment });
+    res.json(report);
   });
 
   app.post('/api/orders/import', requireAuth, async (req, res) => {

@@ -375,3 +375,107 @@ test('CSV import validates auth/mapping, handles duplicates & bad rows, and scor
   assert.equal(laterById[`${RUN_ID}-CSV-0`].score, 20);
   assert.equal(laterById[`${RUN_ID}-CSV-4`].score, 45);
 });
+
+test('GET /api/analytics returns store-scoped pincode/product return rates and exact backtest', async () => {
+  assert.equal((await api('/api/analytics')).status, 401);
+  assert.equal((await api('/api/analytics?threshold=101', { cookie: storeACookie })).status, 400);
+  assert.equal((await api('/api/analytics?threshold=35.5', { cookie: storeACookie })).status, 400);
+  assert.equal((await api('/api/analytics?threshold=abc', { cookie: storeACookie })).status, 400);
+  assert.equal((await api('/api/analytics?payment=UPI', { cookie: storeACookie })).status, 400);
+
+  // Create a dedicated Store C so exact counts are independent of earlier tests.
+  const signupC = await api('/api/auth/signup', {
+    method: 'POST',
+    body: {
+      storeName: 'Gamma Analytics',
+      email: `store-c-${RUN_ID.toLowerCase()}@example.test`,
+      password: 'TestPassword789!',
+    },
+  });
+  assert.equal(signupC.status, 201);
+  const storeCCookie = signupC.sessionCookie;
+  createdStoreIds.push(signupC.data.store.id);
+
+  // Empty store returns null rates (never invents 0%).
+  const emptyRes = await api('/api/analytics', { cookie: storeCCookie });
+  assert.equal(emptyRes.status, 200);
+  assert.equal(emptyRes.data.summary.totalOrders, 0);
+  assert.equal(emptyRes.data.summary.returnRate, null);
+  assert.equal(emptyRes.data.backtest.precision, null);
+  assert.equal(emptyRes.data.backtest.recall, null);
+
+  // Import 5 synthetic orders:
+  // 1) score 20, refused (missed at 60 and 35)       — 110001, Kurta, COD
+  // 2) score 45, refused (missed at 60, caught at 35) — 800001, Earbuds, COD (bad pincode)
+  // 3) score 60, refused (caught at 60 & 35)          — 800001, Earbuds, COD (high value + bad pin)
+  // 4) score 60, delivered (false alarm at 60 & 35)   — 110001, (unspecified), COD (high value + bad pin? no: addr short + high value + COD = 55; use 800001 for 60!)
+  // 5) score 0, delivered (passed, PREPAID)           — 560038, Wallet, PREPAID
+  const csv = [
+    'Order ID,Date,Mobile,Address,PIN,Amount,Payment,Status,Product',
+    `${RUN_ID}-AN-1,2026-01-01,9000011101,"12, Second Floor, Main Market Road, Delhi",110001,999,COD,refused,Kurta`,
+    `${RUN_ID}-AN-2,2026-01-02,9000011102,"12, Second Floor, Main Market Road, Delhi",000111,999,COD,refused,Earbuds`,
+    `${RUN_ID}-AN-3,2026-01-03,9000011103,"12, Second Floor, Main Market Road, Delhi",000111,2500,COD,refused,Earbuds`,
+    `${RUN_ID}-AN-4,2026-01-04,9000011104,"12, Second Floor, Main Market Road, Delhi",000111,2500,COD,delivered,`,
+    `${RUN_ID}-AN-5,2026-01-05,9000011105,"45 MG Road, Indiranagar, Bengaluru",560038,3000,PREPAID,delivered,Wallet`,
+    `${RUN_ID}-AN-6,2026-01-06,9000011106,"45 MG Road, Indiranagar, Bengaluru",560038,999,COD,pending,Wallet`,
+  ].join('\n');
+  const imp = await api('/api/orders/import', {
+    method: 'POST',
+    cookie: storeCCookie,
+    body: {
+      csvText: csv,
+      mapping: {
+        orderId: 'Order ID', orderedAt: 'Date', phone: 'Mobile', address: 'Address',
+        pincode: 'PIN', amount: 'Amount', payment: 'Payment', status: 'Status', product: 'Product',
+      },
+    },
+  });
+  assert.equal(imp.status, 200);
+  assert.equal(imp.data.imported, 6);
+  const cDocs = await Order.find({ storeId: signupC.data.store.id }, { _id: 1 }).lean();
+  createdOrderIds.push(...cDocs.map(d => d._id));
+
+  // Threshold 60 (default): AN-3 (refused) & AN-4 (delivered) flagged; AN-1 & AN-2 missed refusals; AN-5 passed.
+  const r60 = await api('/api/analytics?threshold=60', { cookie: storeCCookie });
+  assert.equal(r60.status, 200);
+  assert.deepEqual(r60.data.summary, {
+    totalOrders: 6, pending: 1, completed: 5, delivered: 2, refused: 3, returnRate: 60,
+  });
+  assert.equal(r60.data.backtest.completed, 5);
+  assert.equal(r60.data.backtest.flaggedAndRefused, 1);
+  assert.equal(r60.data.backtest.flaggedButDelivered, 1);
+  assert.equal(r60.data.backtest.missedRefusals, 2);
+  assert.equal(r60.data.backtest.passedAndDelivered, 1);
+  assert.equal(r60.data.backtest.precision, 50); // 1/2
+  assert.equal(r60.data.backtest.recall, 33.3); // 1/3
+  assert.equal(r60.data.backtest.smallSampleWarning, true);
+
+  // Verify pincode & product grouping.
+  const pin000 = r60.data.byPincode.find(p => p.pincode === '000111');
+  assert.equal(pin000.completed, 3);
+  assert.equal(pin000.refused, 2);
+  assert.equal(pin000.returnRate, 66.7);
+
+  const earbuds = r60.data.byProduct.find(p => p.product === 'Earbuds');
+  assert.equal(earbuds.completed, 2);
+  assert.equal(earbuds.refused, 2);
+  assert.equal(earbuds.returnRate, 100);
+
+  const unspec = r60.data.byProduct.find(p => p.product === '(unspecified)');
+  assert.equal(unspec.delivered, 1);
+  assert.equal(unspec.returnRate, 0);
+
+  // Threshold 35 catches AN-2 too!
+  const r35 = await api('/api/analytics?threshold=35&payment=COD', { cookie: storeCCookie });
+  assert.equal(r35.status, 200);
+  assert.equal(r35.data.summary.totalOrders, 5); // excludes PREPAID AN-5
+  assert.equal(r35.data.backtest.completed, 4);
+  assert.equal(r35.data.backtest.flaggedAndRefused, 2);
+  assert.equal(r35.data.backtest.missedRefusals, 1);
+  assert.equal(r35.data.backtest.passedAndDelivered, 0);
+  assert.equal(r35.data.backtest.recall, 66.7); // 2/3
+
+  // Ensure Store B's analytics do NOT leak Store C's orders.
+  const rB = await api('/api/analytics', { cookie: storeBCookie });
+  assert.equal(rB.data.byPincode.find(p => p.pincode === '000111'), undefined);
+});
