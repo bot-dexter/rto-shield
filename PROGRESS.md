@@ -16,7 +16,10 @@ Project root: `D:\rto-shield\rto-shield` (inside workspace `D:\rto-shield`)
 - **Phase 4 — Analytics & rule backtest** (`f529107`).
 - **Phase 5 — Signed order webhook, idempotency, and MongoDB job queue with retries (mock provider)** (`76ec64c`).
 - **Phase 6 — Conditional Python scoring model: SKIPPED (insufficient real labelled data)** (`5a77600`).
-- **Phase 7 — README, architecture diagram, limitations, and deployment prep** (complete, awaiting user OK):
+- **Post-Phase 7 hardening & polish**:
+  - Upgraded `mongoose` from `^8.9.0` (resolved `8.24.15`) to `^9.13.6` (`npm audit`: **0 vulnerabilities**). Replaced deprecated `{ new: true }` with `{ returnDocument: 'after' }` in `server/app.js` and `server/queue.js`.
+  - Polished `client/src/style.css` (card surfaces, clean dark/light theme tokens, pill status badges, tabular numbers, responsive form/panel layout).
+- **Phase 7 — README, architecture diagram, limitations, and deployment prep** (`5357171`).
   - Added `server/rateLimit.js`: zero-dependency fixed-window in-memory rate limiter with memory pruning and `Retry-After` header, applied to `/api/auth/signup` and `/api/auth/login`.
   - Updated `server/app.js`: disabled `x-powered-by`, added `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, optional `trustProxy`, and single-origin static serving of `client/dist` (with Express 5 `/{*splat}` SPA fallback after `/api` JSON 404).
   - Updated `server/index.js`: auto-enables `clientDistDir` and `trustProxy` when `NODE_ENV=production` and `client/dist/index.html` exists; adds 5s forced exit timeout to graceful shutdown.
@@ -27,17 +30,15 @@ Project root: `D:\rto-shield\rto-shield` (inside workspace `D:\rto-shield`)
   - Verified: `npm test` -> **36/36 pass** (1,443 ms); `client` `npm run build` -> pass (483 ms); `NODE_ENV=production` smoke test on port `4007` -> `/api/health` `200` + `nosniff`, `/` `200`, `/dashboard` `200` (SPA fallback), `/api/nope` `404`.
 
 ## In Progress
-- All 7 planned phases complete; awaiting user review/OK on Phase 7.
+- Complete and polished; ready for optional local DB index cleanup or live deployment.
 
 ## Next (Optional Future Improvements)
-- Upgrade `mongoose` after testing compatibility to resolve the transitive `mongodb` `npm audit` advisories.
 - Drop the legacy global `orderId_1` index on local `rto` DB if using multiple stores locally (and clean up `rto_shield_baseline_check` if desired — user approval required before deleting data).
 - Add a visibility-timeout reaper for stale `processing` jobs if deploying multi-worker or high-reliability queues.
 - Swap the in-memory auth rate limiter for Redis/edge rate limiting when scaling beyond 1 Node instance.
 - Collect real labelled COD delivery outcomes before revisiting a Phase 6 Python model (chronological split, honest comparison against `server/score.js`).
 
 ## Known Issues / Notes
-- `npm audit` in `server/` reports critical advisories in the transitive `mongodb` driver pulled in by `mongoose@^8.9.0`. Documented in `README.md`; left untouched pending user approval for dependency upgrades.
 - `rto_shield_baseline_check` DB (2 synthetic orders from Phase 1 probe) and Phase 1 orders in `rto` were left untouched.
 - Docker binary is not installed on this machine, so `Dockerfile` was carefully authored but not built locally (`docker build` not run here).
 - No real customer data in the repo; only `sample-data/synthetic-orders-sample.csv` (clearly labeled synthetic).

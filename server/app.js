@@ -284,7 +284,7 @@ export function createApp({
     const job = await Job.findOneAndUpdate(
       { _id: req.params.id, storeId: req.storeId, status: 'dead' },
       { $set: { status: 'queued', attempts: 0, nextRunAt: new Date(), lastError: '' } },
-      { new: true },
+      { returnDocument: 'after' },
     );
     if (!job) return res.status(404).json({ error: 'Failed job not found' });
     res.json(serializeJob(job));
@@ -366,7 +366,7 @@ export function createApp({
     const order = await Order.findOneAndUpdate(
       { _id: req.params.id, storeId: req.storeId },
       { status },
-      { new: true, runValidators: true },
+      { returnDocument: 'after', runValidators: true },
     );
     if (!order) return res.status(404).json({ error: 'Order not found' });
     res.json(serializeOrder(order));

@@ -137,5 +137,5 @@ If upgrading a database created before Phase 2, drop the legacy global unique `o
 - **Mock messaging provider.** The confirmation queue does not send real SMS or WhatsApp messages and logs masked phone numbers only (`XXXXXX3210`).
 - **Stuck `processing` jobs.** If the Node process crashes hard mid-job, a visibility-timeout reaper is needed to return stale `processing` jobs to `queued`.
 - **Stateless JWT logout & in-memory rate limiter.** Logout clears the `HttpOnly` cookie (copied tokens stay valid until 7-day expiry without a server-side revocation list). The built-in auth rate limiter lives in process memory; multi-instance deployments should use Redis or edge rate limiting.
-- **Dependency advisory note.** `npm audit` in `server/` currently reports critical advisories in the transitive `mongodb` driver pulled in by `mongoose@^8.9.0`. Review and upgrade `mongoose` before exposing the service publicly with real customer data.
+- **Dependency status.** `npm audit` reports `0` vulnerabilities after upgrading `mongoose` to `9.13.6`.
 - **Privacy note.** Never commit `.env` or real customer exports. Raw phone numbers are normalized in MongoDB for history matching and masked everywhere else (`phoneMasked`).

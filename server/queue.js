@@ -55,7 +55,7 @@ export async function processNextJob({
   const job = await Job.findOneAndUpdate(
     claimFilter,
     { $set: { status: 'processing' }, $inc: { attempts: 1 } },
-    { sort: { nextRunAt: 1, createdAt: 1 }, new: true },
+    { sort: { nextRunAt: 1, createdAt: 1 }, returnDocument: 'after' },
   );
   if (!job) return null;
 
